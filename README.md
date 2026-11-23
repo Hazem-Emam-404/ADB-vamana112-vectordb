@@ -1,7 +1,6 @@
 # Advanced Database Systems (ADB) — 20M Vector Semantic Search
 
-An on-disk Approximate Nearest Neighbor (ANN) search engine designed for **20,000,000 64-dimensional vectors** (5.12 GB) under a strict **200 MB memory limit** and a **3.0-second per-query latency constraint**, strictly following the course cost model:
-$$\text{Cost} = \text{bytes\_read} + 100 \times \frac{\text{dist\_bytes}}{256}$$
+An on-disk Approximate Nearest Neighbor (ANN) search engine designed for **20,000,000 64-dimensional vectors** (5.12 GB) under a strict **200 MB memory limit** and a **3.0-second per-query latency constraint**.
 
 ---
 
