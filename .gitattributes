@@ -1,2 +1,8 @@
 *.i32 filter=lfs diff=lfs merge=lfs -text
 *.u8 filter=lfs diff=lfs merge=lfs -text
+vamana112_index/*.p25 filter=lfs diff=lfs merge=lfs -text
+vamana112_index/*.u32 filter=lfs diff=lfs merge=lfs -text
+vamana112_index/*.b1 filter=lfs diff=lfs merge=lfs -text
+vamana112_index/*.b2 filter=lfs diff=lfs merge=lfs -text
+vamana112_index/*.lo2 filter=lfs diff=lfs merge=lfs -text
+vamana112_index/*.i8 filter=lfs diff=lfs merge=lfs -text
