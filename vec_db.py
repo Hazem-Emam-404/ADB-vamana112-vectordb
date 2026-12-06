@@ -1,77 +1,61 @@
 """
-vec_db.py  --  2-Level IVF + 2-Stage Residual PQ implementation (Advanced Databases project)
+vec_db.py -- On-Disk 3-Layer HNSW/Vamana (M=32, 25-bit packed IDs)
+             + Unbiased FWHT 1+1+2 Bitplane Cascade (8B -> 8B -> 16B)
+             + Batched Adaptive Patience/Gap Early Stopping
+             + Two-Stage Reranking (int8 66B -> exact float32 256B)
 
-This file preserves the REQUIRED interface and the REQUIRED cost counting from
-the reference brute-force template.
+Strict zero-cache implementation preserving the exact VecDB interface and
+honest per-query bytes_read / dist_bytes counters.
 
-Two search functions
---------------------
-retrieve_one(query, nprobe1, top_k=10)  <-- IMPLEMENTED WITH 2-LEVEL IVF + 2-STAGE PQ
-    Answers ONE query. Returns (result, bytes_read, dist_bytes).
-    NO CACHE, anywhere:
-      - nothing may be loaded at import time / at module level either,
-      - nothing may be stored on self and reused across calls,
-      - no global variables, no functools.lru_cache, no on-disk OS cache
-        assumptions.
-    Everything it needs, including small files such as centroids, is read from
-    disk inside this call, every time it is called.
-
-retrieve(queries, skip, top_k=10)       <-- PROVIDED, DO NOT CHANGE
-    Loops over the queries, calls retrieve_one for each, and sums the counters.
-    Because of this, costs are automatically counted PER QUERY.
-
-The second parameter (`nprobe1`) is the TUNABLE parameter: the number of
-Level-1 super-clusters (out of K1=256) probed per query. Larger `nprobe1`
-widens the coarse search and scales the adaptive early-stopping window and
-refinement budgets, trading higher cost for higher recall.
-
-Cost model (used for ranking):
-    cost = bytes_read + C * dist_bytes / 256
-    dist_bytes = distance_computations * bytes_per_vector_compared
-where C = 100 and 256 = size in bytes of one float32 vector of dimension 64.
+Tunable parameter (2nd argument of retrieve_one / retrieve):
+    ef_search : beam-search width cap (positive integer). Larger ef_search
+                widens the beam, increases patience and score-gap tolerance,
+                widens prefix neighbor reads m_read (up to M0=32), deepens
+                L2/L1 multi-seed entry, and scales int8/float32 reranking.
 """
 
+import heapq
 import os
 from typing import Annotated, List, Tuple
 
 import numpy as np
 
-DIMENSION = 64                                   # embedding size
-FLOAT32_ELEMENT_SIZE = np.dtype(np.float32).itemsize     # 4 bytes
-ROW_BYTES = DIMENSION * FLOAT32_ELEMENT_SIZE             # 256 bytes per stored vector
+DIMENSION = 64
+FLOAT32_ELEMENT_SIZE = np.dtype(np.float32).itemsize  # 4 bytes
+ROW_BYTES = DIMENSION * FLOAT32_ELEMENT_SIZE  # 256 bytes
+FLOAT16_ELEMENT_SIZE = np.dtype(np.float16).itemsize  # 2 bytes
 
-# Rows scored per chunk. Keeps peak RAM small (about 2 MB with the default)
-# while avoiding one Python call per row.
-CHUNK_ROWS = 2000
+# Cost model constants (unchanged from reference)
+C = 100
+FLOAT32_VECTOR_BYTES = 256
 
-# ---- Index constants (pure configuration constants; no data cached) ----
-FLOAT16_ELEMENT_SIZE = np.dtype(np.float16).itemsize     # 2 bytes
-CENT_I8_BYTES = DIMENSION + FLOAT16_ELEMENT_SIZE         # 66 bytes (64 int8 + 2B f16 scale)
-PQ8_M = 8
-PQ8_SUB = DIMENSION // PQ8_M                             # 8 dims per sub-vector
-PQ16_M = 16
-PQ16_SUB = DIMENSION // PQ16_M                           # 4 dims per sub-vector
-PQ_KS = 256
-MAX_R = 4000
-MIN_PROBES = 4
+# ---- Index configuration constants (pure constants; no cached data) ----
+M0 = 32  # Layer-0 degree (packed 25-bit IDs)
+NODE_L0_BYTES = (M0 * 25) // 8  # 100 bytes per node (32 * 25 bits)
+M_UPPER = 16  # Upper-layer degree
+UPPER_ROW_U32 = 2 + 2 * M_UPPER  # 34 uint32 = 136 bytes
+UPPER_ROW_BYTES = UPPER_ROW_U32 * 4
 
-# Tuned operating profiles keyed by the meaningful parameter `nprobe1`
-# (number of Level-1 super-clusters probed out of 256):
-#   nprobe1 -> (delta, max_nprobe2, r_mid, r_exact)
-# Any intermediate or out-of-range positive nprobe1 is smoothly interpolated.
-_NPROBE1_PROFILES = {
-    10:  (0.175,   30,  1600,  150),   # Recall@10 >= 0.75
-    12:  (0.205,   42,  2000,  190),   # Recall@10 >= 0.80
-    18:  (0.262,   75,  2800,  240),   # Recall@10 >= 0.85
-    28:  (0.303,  122,  4200,  320),   # Recall@10 >= 0.90
-    50:  (0.360,  320,  7500,  420),   # Recall@10 >= 0.95
-    96:  (0.425,  850, 15000,  680),   # Recall@10 >= 0.98
-    144: (0.498, 1480, 25000, 1150),   # Recall@10 >= 0.99
-}
+B1_BYTES = 8  # 64-bit MSB bitplane
+B2_BYTES = 8  # 64-bit 2nd bitplane
+LO2_BYTES = 16  # 64x2-bit lower bitplanes
+VEC_I8_BYTES = DIMENSION + FLOAT16_ELEMENT_SIZE  # 66 bytes (64 int8 + 2B f16 scale)
+
+RFWHT_SEED = 2026
+_SIGMA = np.float32(1.0 / np.sqrt(DIMENSION))
+_STEP4 = np.float32(0.335) * _SIGMA
+
+# Unbiased 1+1+2 cascade calibration constants for FWHT unit vectors
+_ALPHA1 = np.float32(0.923)
+_M1 = np.float32(0.075)
+_ALPHA2 = np.float32(1.017)
+_M2 = np.float32(0.040)
+_K_TRACK = 20
+_WARMUP_HOPS = 5
 
 
 # ----------------------------------------------------------------------
-# Pure stateless math / I/O helpers (no global state or caching)
+# Pure stateless math, bit-packing, and I/O helpers (no mutable globals)
 # ----------------------------------------------------------------------
 def _normalize(x: np.ndarray) -> np.ndarray:
     n = np.linalg.norm(x, axis=1, keepdims=True)
@@ -79,10 +63,18 @@ def _normalize(x: np.ndarray) -> np.ndarray:
     return (x / n).astype(np.float32)
 
 
-def _fwht(x: np.ndarray) -> np.ndarray:
-    """Orthonormal Walsh-Hadamard Transform along the last axis (d=64)."""
-    y = np.asarray(x, dtype=np.float32).copy()
-    orig_shape = y.shape
+def _rfwht_signs() -> np.ndarray:
+    return (
+        np.random.default_rng(RFWHT_SEED)
+        .choice([-1.0, 1.0], size=DIMENSION)
+        .astype(np.float32)
+    )
+
+
+def _rfwht(x: np.ndarray) -> np.ndarray:
+    """Orthonormal Randomized Walsh-Hadamard Transform along last axis (d=64)."""
+    y = (np.asarray(x, dtype=np.float32) * _rfwht_signs()).copy()
+    orig = y.shape
     y = y.reshape(-1, DIMENSION)
     h = 1
     while h < DIMENSION:
@@ -92,659 +84,592 @@ def _fwht(x: np.ndarray) -> np.ndarray:
         y[:, :, 0, :] = a + b
         y[:, :, 1, :] = a - b
         h *= 2
-    y = y.reshape(orig_shape)
+    y = y.reshape(orig)
     y *= np.float32(1.0 / np.sqrt(DIMENSION))
     return y
 
 
-def _quantize_i8(vecs: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-    scales = (np.maximum(np.max(np.abs(vecs), axis=1), 1e-6) / 127.0).astype(np.float16)
-    q = np.clip(np.round(vecs / scales.astype(np.float32)[:, None]), -127, 127).astype(np.int8)
-    return q, scales
+def pack_ids_25bit(adj: np.ndarray) -> np.ndarray:
+    """Packs (N, 32) uint32 IDs (< 33,554,432) into (N, 100) uint8 bytes."""
+    a = np.asarray(adj, dtype=np.uint64).reshape(-1, 4, 8)
+    out = np.empty((a.shape[0], 4, 25), dtype=np.uint8)
+    v0, v1, v2, v3, v4, v5, v6, v7 = [a[:, :, i] for i in range(8)]
+    w0 = v0 | (v1 << np.uint64(25)) | ((v2 & np.uint64(0x3FFF)) << np.uint64(50))
+    w1 = (
+        (v2 >> np.uint64(14))
+        | (v3 << np.uint64(11))
+        | (v4 << np.uint64(36))
+        | ((v5 & np.uint64(0x7)) << np.uint64(61))
+    )
+    w2 = (
+        (v5 >> np.uint64(3))
+        | (v6 << np.uint64(22))
+        | ((v7 & np.uint64(0x1FFFF)) << np.uint64(47))
+    )
+    b24 = (v7 >> np.uint64(17)).astype(np.uint8)
+    out[:, :, 0:8] = w0.view(np.uint8).reshape(-1, 4, 8)
+    out[:, :, 8:16] = w1.view(np.uint8).reshape(-1, 4, 8)
+    out[:, :, 16:24] = w2.view(np.uint8).reshape(-1, 4, 8)
+    out[:, :, 24] = b24
+    return out.reshape(-1, NODE_L0_BYTES)
 
 
-def _pread_rows(path: str, sorted_positions: np.ndarray, row_bytes: int, dtype) -> np.ndarray:
-    """Reads exact scattered rows without faulting pages into mmap RSS (Linux & Windows)."""
-    if sorted_positions.size == 0:
-        return np.empty(0, dtype=dtype)
-    pos_list = sorted_positions.tolist()
-    if hasattr(os, "pread"):
-        fd = os.open(path, os.O_RDONLY)
-        try:
-            raw = b"".join(os.pread(fd, row_bytes, p * row_bytes) for p in pos_list)
-        finally:
-            os.close(fd)
+def _unpack_ids_25bit_batch(raw_2d: np.ndarray, m_read: int) -> np.ndarray:
+    """Vectorized 25-bit unpack: (B, id_read_bytes) uint8 -> (B, m_read) uint32."""
+    b, nb = raw_2d.shape
+    if nb < NODE_L0_BYTES:
+        padded = np.zeros((b, NODE_L0_BYTES), dtype=np.uint8)
+        padded[:, :nb] = raw_2d
+        a = padded.reshape(b, 4, 25)
     else:
-        chunks = []
-        with open(path, "rb", buffering=0) as f:
-            for p in pos_list:
-                f.seek(p * row_bytes)
-                chunks.append(f.read(row_bytes))
-        raw = b"".join(chunks)
-    return np.frombuffer(raw, dtype=dtype).copy()
+        a = raw_2d.reshape(b, 4, 25)
+    w0 = np.ascontiguousarray(a[:, :, 0:8]).view(np.uint64).reshape(b, 4)
+    w1 = np.ascontiguousarray(a[:, :, 8:16]).view(np.uint64).reshape(b, 4)
+    w2 = np.ascontiguousarray(a[:, :, 16:24]).view(np.uint64).reshape(b, 4)
+    b24 = a[:, :, 24].astype(np.uint64)
+    M = np.uint64(0x1FFFFFF)
+    out = np.empty((b, 4, 8), dtype=np.uint32)
+    out[:, :, 0] = (w0 & M).astype(np.uint32)
+    out[:, :, 1] = ((w0 >> np.uint64(25)) & M).astype(np.uint32)
+    out[:, :, 2] = (((w0 >> np.uint64(50)) | (w1 << np.uint64(14))) & M).astype(
+        np.uint32
+    )
+    out[:, :, 3] = ((w1 >> np.uint64(11)) & M).astype(np.uint32)
+    out[:, :, 4] = ((w1 >> np.uint64(36)) & M).astype(np.uint32)
+    out[:, :, 5] = (((w1 >> np.uint64(61)) | (w2 << np.uint64(3))) & M).astype(
+        np.uint32
+    )
+    out[:, :, 6] = ((w2 >> np.uint64(22)) & M).astype(np.uint32)
+    out[:, :, 7] = (((w2 >> np.uint64(47)) | (b24 << np.uint64(17))) & M).astype(
+        np.uint32
+    )
+    return out.reshape(b, M0)[:, :m_read]
 
 
-def _assign_flat(x: np.ndarray, cent: np.ndarray, spherical: bool) -> np.ndarray:
-    k = cent.shape[0]
-    chunk = max(1024, 32_000_000 // k)
-    out = np.empty(x.shape[0], dtype=np.int32)
-    half_sq = None if spherical else 0.5 * (cent.astype(np.float64) ** 2).sum(1).astype(np.float32)
-    for a in range(0, x.shape[0], chunk):
-        s = x[a:a + chunk] @ cent.T
-        if not spherical:
-            s -= half_sq
-        out[a:a + chunk] = np.argmax(s, axis=1)
+def pack_112_bitplanes(x_rot: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Quantizes (N, 64) rotated unit vectors into exact 1+1+2 bitplanes (8B, 8B, 16B)."""
+    q4 = np.clip(np.floor(x_rot / _STEP4) + 8, 0, 15).astype(np.uint8)
+    b3 = (q4 >> 3) & 1
+    b2 = (q4 >> 2) & 1
+    lo2 = (q4 & 3).reshape(-1, 16, 4)
+    p_b1 = np.packbits(b3, axis=1, bitorder="little")
+    p_b2 = np.packbits(b2, axis=1, bitorder="little")
+    p_lo2 = (
+        lo2[:, :, 0] | (lo2[:, :, 1] << 2) | (lo2[:, :, 2] << 4) | (lo2[:, :, 3] << 6)
+    ).astype(np.uint8)
+    return (
+        np.ascontiguousarray(p_b1),
+        np.ascontiguousarray(p_b2),
+        np.ascontiguousarray(p_lo2),
+    )
+
+
+def pack_i8_vectors(x_rot: np.ndarray) -> np.ndarray:
+    """Packs (N, 64) rotated vectors into (N, 66) uint8: [64 int8 | 2B float16 scale]."""
+    n = x_rot.shape[0]
+    scales = (np.maximum(np.max(np.abs(x_rot), axis=1), 1e-6) / 127.0).astype(
+        np.float16
+    )
+    q = np.clip(np.round(x_rot / scales.astype(np.float32)[:, None]), -127, 127).astype(
+        np.int8
+    )
+    out = np.empty((n, VEC_I8_BYTES), dtype=np.uint8)
+    out[:, :DIMENSION] = q.view(np.uint8)
+    out[:, DIMENSION:] = scales.view(np.uint8).reshape(n, 2)
     return out
 
 
-def _kmeans(x: np.ndarray, k: int, iters: int, spherical: bool, seed: int = 0) -> np.ndarray:
-    rng = np.random.default_rng(seed)
-    n, d = x.shape
-    if n <= k:
-        cent = x.astype(np.float32).copy()
-        return _normalize(cent) if spherical else cent
-    cent = x[rng.choice(n, k, replace=False)].astype(np.float32).copy()
-    for _ in range(iters):
-        a = _assign_flat(x, cent, spherical)
-        counts = np.bincount(a, minlength=k)
-        new = np.zeros((k, d), dtype=np.float64)
-        for j in range(d):
-            new[:, j] = np.bincount(a, weights=x[:, j], minlength=k)
-        empty = counts == 0
-        counts[empty] = 1
-        new /= counts[:, None]
-        if empty.any():
-            new[empty] = x[rng.choice(n, int(empty.sum()), replace=False)]
-        cent = new.astype(np.float32)
-        if spherical:
-            cent = _normalize(cent)
-    return cent
+def _build_112_luts(q_rot: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Builds query-only LUTs for b1 (8B), b2 (8B), and lo2 (16B) — 0 bytes from disk."""
+    bits = (
+        (np.arange(256, dtype=np.uint8)[:, None] >> np.arange(8, dtype=np.uint8)) & 1
+    ).astype(np.float32)
+    signed = (2.0 * bits - 1.0).T
+    q8 = q_rot.reshape(8, 8)
+    lut_b1 = (q8 @ (signed * (np.float32(4.0) * _STEP4))).astype(np.float32).reshape(-1)
+    lut_b2 = (q8 @ (signed * (np.float32(2.0) * _STEP4))).astype(np.float32).reshape(-1)
+
+    idx = np.arange(256, dtype=np.uint8)
+    L2 = np.vstack(
+        [
+            ((idx & 3).astype(np.float32) - 1.5) * _STEP4,
+            (((idx >> 2) & 3).astype(np.float32) - 1.5) * _STEP4,
+            (((idx >> 4) & 3).astype(np.float32) - 1.5) * _STEP4,
+            (((idx >> 6) & 3).astype(np.float32) - 1.5) * _STEP4,
+        ]
+    )
+    lut_lo2 = (q_rot.reshape(16, 4) @ L2).astype(np.float32).reshape(-1)
+    return lut_b1, lut_b2, lut_lo2
 
 
-def _assign_two_level(x: np.ndarray, c1: np.ndarray, c2: np.ndarray,
-                      c1_offs: np.ndarray, probe1: int = 4) -> np.ndarray:
-    n = x.shape[0]
-    k1 = c1.shape[0]
-    p1 = min(probe1, k1)
-    s1 = x @ c1.T
-    if p1 < k1:
-        top_g = np.argpartition(-s1, p1 - 1, axis=1)[:, :p1]
+def _read_at(handle, size: int, offset: int, use_pread: bool) -> bytes:
+    if use_pread:
+        return os.pread(handle, size, offset)
+    handle.seek(offset)
+    return handle.read(size)
+
+
+def _read_rows(handle, positions: List[int], row_bytes: int, use_pread: bool) -> bytes:
+    if not positions:
+        return b""
+    if use_pread:
+        pread = os.pread
+        return b"".join([pread(handle, row_bytes, p * row_bytes) for p in positions])
+    chunks = []
+    for p in positions:
+        handle.seek(p * row_bytes)
+        chunks.append(handle.read(row_bytes))
+    return b"".join(chunks)
+
+
+def _read_prefix_rows(
+    handle, positions: List[int], read_bytes: int, stride: int, use_pread: bool
+) -> bytes:
+    if not positions:
+        return b""
+    if use_pread:
+        pread = os.pread
+        return b"".join([pread(handle, read_bytes, p * stride) for p in positions])
+    chunks = []
+    for p in positions:
+        handle.seek(p * stride)
+        chunks.append(handle.read(read_bytes))
+    return b"".join(chunks)
+
+
+def _resolve_params(
+    ef_search: int, top_k: int
+) -> Tuple[int, int, float, int, int, int, int, int, int, int]:
+    """
+    Smoothly derives (ef_cap, patience, gap_delta, m_read, r_i8, r_f32, ef_l2, ef_l1, n_seeds, b_pop)
+    from the meaningful tunable parameter `ef_search` (beam-search width cap).
+    """
+    ef = max(int(ef_search), top_k)
+    patience = max(10, int(round(0.082 * (ef**1.055))))
+    base_gap = min(0.30, max(0.10, -0.085 + 0.090 * np.log10(max(ef, 120))))
+    extra_gap = 0.0 if ef <= 2800 else min(0.12, 0.14 * np.log10(ef / 2800.0))
+    gap_delta = float(min(0.24, max(0.055, base_gap * 0.45) + extra_gap))
+    m_read = min(M0, max(16, int(round(10.0 + 1.85 * np.log2(max(ef, 16))))))
+    r_i8 = min(800, max(48, int(round(0.10 * ef + 30))))
+    r_f32 = min(80, max(top_k + 8, int(round(12.0 + 0.0085 * ef))))
+    if ef >= 4500:
+        ef_l2, ef_l1, n_seeds, b_pop = 8, 48, 12, 12
+    elif ef >= 1800:
+        ef_l2, ef_l1, n_seeds, b_pop = 4, 24, 6, 8
+    elif ef >= 600:
+        ef_l2, ef_l1, n_seeds, b_pop = 1, 10, 3, 4
     else:
-        top_g = np.broadcast_to(np.arange(k1, dtype=np.int32), (n, p1))
+        ef_l2, ef_l1, n_seeds, b_pop = 1, 4, 1, 2
+    return ef, patience, gap_delta, m_read, r_i8, r_f32, ef_l2, ef_l1, n_seeds, b_pop
 
-    flat_g = top_g.reshape(-1)
-    flat_r = np.repeat(np.arange(n, dtype=np.int32), p1)
-    ord_g = np.argsort(flat_g)
-    flat_g = flat_g[ord_g]
-    flat_r = flat_r[ord_g]
-    g_counts = np.bincount(flat_g, minlength=k1)
-    g_pos = np.zeros(k1 + 1, dtype=np.int64)
-    g_pos[1:] = np.cumsum(g_counts)
 
-    best_sim = np.full(n, -np.inf, dtype=np.float32)
-    best_cl = np.zeros(n, dtype=np.int32)
-    for g in range(k1):
-        p0, p2 = int(g_pos[g]), int(g_pos[g + 1])
-        if p0 == p2:
-            continue
-        a, b = int(c1_offs[g]), int(c1_offs[g + 1])
-        rows = flat_r[p0:p2]
-        sim = x[rows] @ c2[a:b].T
-        loc = np.argmax(sim, axis=1)
-        val = sim[np.arange(len(rows)), loc]
-        better = val > best_sim[rows]
-        if np.any(better):
-            br = rows[better]
-            best_sim[br] = val[better]
-            best_cl[br] = a + loc[better]
-    return best_cl
+####### build index code ###################
+
+
+############################################
 
 
 class VecDB:
-    def __init__(self, database_file_path="saved_db.dat", index_file_path=None,
-                 new_db=True) -> None:
-        # Only simple values (strings, integers) may be stored here.
-        # Do NOT read files or build arrays in __init__: that would be a cache.
-        # index_file_path defaults to None because the evaluator does not pass
-        # it: it only ever gives you database_file_path (the path to the raw
-        # database it wants you to index). Decide your own index file name(s)
-        # if index_file_path is None.
+    def __init__(
+        self, database_file_path="saved_db.dat", index_file_path=None, new_db=True
+    ) -> None:
+        # Strict zero-cache: only store path strings here.
         self.db_path = database_file_path
         self.index_path = index_file_path
         if new_db:
-            # a new database: build the index over the existing database file
             self._build_index()
 
-    # ------------------------------------------------------------------
-    # Provided utilities
-    # ------------------------------------------------------------------
     def _get_num_records(self) -> int:
         return os.path.getsize(self.db_path) // ROW_BYTES
 
+    def _get_index_dir(self) -> str:
+        if self.index_path:
+            return self.index_path
+        code_dir = os.path.dirname(os.path.abspath(__file__))
+        return os.path.join(code_dir, "vamana112_index")
+
     def insert_records(self, rows: Annotated[np.ndarray, (int, DIMENSION)]):
-        """Appends new rows to the database file and rebuilds the index.
-        OPTIONAL: the evaluator does not call this. Support it only if you
-        want to; it is not required for the project."""
         num_old_records = self._get_num_records()
         num_new_records = len(rows)
         full_shape = (num_old_records + num_new_records, DIMENSION)
-        mmap_vectors = np.memmap(self.db_path, dtype=np.float32, mode="r+", shape=full_shape)
+        mmap_vectors = np.memmap(
+            self.db_path, dtype=np.float32, mode="r+", shape=full_shape
+        )
         mmap_vectors[num_old_records:] = rows
         mmap_vectors.flush()
-        # Insertions are optional. Rebuild the index (or update it incrementally).
         self._build_index()
 
     def get_one_row(self, row_num: int) -> np.ndarray:
-        """Reads ONE row from disk without loading the whole file."""
         offset = row_num * ROW_BYTES
-        mmap_vector = np.memmap(self.db_path, dtype=np.float32, mode="r",
-                                shape=(1, DIMENSION), offset=offset)
+        mmap_vector = np.memmap(
+            self.db_path,
+            dtype=np.float32,
+            mode="r",
+            shape=(1, DIMENSION),
+            offset=offset,
+        )
         return np.array(mmap_vector[0])
 
     def get_all_rows(self) -> np.ndarray:
-        """Loads the ENTIRE database into memory at once.
-
-        DANGER: on the 20M-row database this is ~5.12 GB, which by itself
-        blows the 200 MB retrieval memory limit many times over. Do not
-        call this from _build_index() in a way that keeps the result
-        alive into retrieve_one() (that would also be a cache), and never
-        call it from retrieve_one() at all. It exists only as a debugging
-        / offline-inspection convenience.
-        """
         num_records = self._get_num_records()
-        vectors = np.memmap(self.db_path, dtype=np.float32, mode="r",
-                            shape=(num_records, DIMENSION))
+        vectors = np.memmap(
+            self.db_path, dtype=np.float32, mode="r", shape=(num_records, DIMENSION)
+        )
         return np.array(vectors)
 
     def _build_index(self):
-        # Your index building logic goes here: it reads the database and writes
-        # index files to disk without keeping anything in memory afterwards.
-        self._build_ivfpq2_index()
+        from build_20m_vamana112 import build_vamana112_index
+
+        build_vamana112_index(self.db_path, self._get_index_dir())
 
     # ------------------------------------------------------------------
-    # Instrumented read: kept unchanged from the reference implementation.
+    # Retrieval (strict zero-cache, exact honest per-query accounting)
     # ------------------------------------------------------------------
-    def _read_rows(self, start_row: int, n_rows: int, step: int = 1) -> Tuple[np.ndarray, int]:
-        """
-        Reads `n_rows` rows starting at `start_row`, keeping every `step`-th row
-        (step=1 -> contiguous read). Returns (rows, bytes_read).
+    def retrieve_one(
+        self,
+        query: Annotated[np.ndarray, (DIMENSION,)],
+        ef_search: int,
+        top_k: int = 10,
+    ) -> Tuple[List[int], int, int]:
+        q32 = np.asarray(query, dtype=np.float32).reshape(-1)
+        if q32.size != DIMENSION:
+            raise ValueError(f"retrieve_one expects {DIMENSION} floats; got {q32.size}")
 
-        For step > 1 only the rows that are kept are counted as read; this
-        models a system that seeks directly to each kept row.
-        """
-        mm = np.memmap(self.db_path, dtype=np.float32, mode="r",
-                       offset=start_row * ROW_BYTES, shape=(n_rows, DIMENSION))
-        rows = np.array(mm[::step])          # copies only the kept rows into RAM
-        del mm
-        return rows, rows.shape[0] * ROW_BYTES
+        nq = float(np.linalg.norm(q32))
+        qn = (q32 / (nq if nq > 0 else 1.0)).astype(np.float32)
+        q_rot = _rfwht(qn)
 
-    # ------------------------------------------------------------------
-    # Additional helper methods for 2-Level IVF + 2-Stage Residual PQ
-    # ------------------------------------------------------------------
-    def _get_index_dir(self) -> str:
-        """Resolves the index directory path without mutating self."""
-        return self.index_path if self.index_path else self.db_path + ".ivfpq2"
+        ef, patience, gap_delta, m_read, r_i8, r_f32, ef_l2, ef_l1, n_seeds, b_pop = (
+            _resolve_params(ef_search, top_k)
+        )
+        id_read_bytes = (m_read * 25 + 7) // 8
 
-    def _resolve_search_params(self, nprobe1: int, top_k: int) -> Tuple[int, float, int, int, int]:
-        """Maps meaningful `nprobe1` (Level-1 super-clusters to probe) to search parameters."""
-        nprobe1 = int(nprobe1)
-        if nprobe1 < 1:
-            raise ValueError(f"nprobe1 must be >= 1; got {nprobe1}")
-        if nprobe1 in _NPROBE1_PROFILES:
-            delta, max_nprobe2, r_mid, r_exact = _NPROBE1_PROFILES[nprobe1]
-            return nprobe1, delta, max_nprobe2, r_mid, max(r_exact, top_k)
-
-        anchors = sorted(_NPROBE1_PROFILES.keys())
-        deltas = [_NPROBE1_PROFILES[k][0] for k in anchors]
-        max_np2s = [_NPROBE1_PROFILES[k][1] for k in anchors]
-        r_mids = [_NPROBE1_PROFILES[k][2] for k in anchors]
-        r_exacts = [_NPROBE1_PROFILES[k][3] for k in anchors]
-
-        if nprobe1 < anchors[0]:
-            scale = nprobe1 / float(anchors[0])
-            delta = max(0.05, deltas[0] * scale)
-            max_nprobe2 = max(nprobe1, int(round(max_np2s[0] * scale)))
-            r_mid = max(top_k, int(round(r_mids[0] * scale)))
-            r_exact = max(top_k, int(round(r_exacts[0] * scale)))
-        elif nprobe1 > anchors[-1]:
-            scale = nprobe1 / float(anchors[-1])
-            delta = min(1.0, deltas[-1] + 0.08 * np.log2(scale))
-            max_nprobe2 = min(16384, int(round(max_np2s[-1] * scale)))
-            r_mid = min(60000, int(round(r_mids[-1] * scale)))
-            r_exact = min(MAX_R, max(top_k, int(round(r_exacts[-1] * scale))))
-        else:
-            delta = float(np.interp(nprobe1, anchors, deltas))
-            max_nprobe2 = int(round(np.interp(nprobe1, anchors, max_np2s)))
-            r_mid = int(round(np.interp(nprobe1, anchors, r_mids)))
-            r_exact = max(top_k, int(round(np.interp(nprobe1, anchors, r_exacts))))
-
-        return nprobe1, delta, max_nprobe2, r_mid, min(r_exact, MAX_R)
-
-    def _build_ivfpq2_index(self):
-        import time
-        t0 = time.time()
-        N = self._get_num_records()
-        idx = self._get_index_dir()
-        os.makedirs(idx, exist_ok=True)
-
-        if N >= 10_000_000:
-            K1, K2_target = 256, 16384
-            n_sample = 1_500_000
-        else:
-            K1 = max(4, int(N ** 0.25))
-            K2_target = max(K1 * 4, int(N ** 0.5))
-            n_sample = N
-
-        mm = np.memmap(self.db_path, dtype=np.float32, mode="r", shape=(N, DIMENSION))
-        print(f"[build] N={N:,}  K1={K1}  K2_target={K2_target}")
-
-        step = max(1, N // n_sample)
-        sample = _fwht(_normalize(np.array(mm[::step])))
-
-        c1 = _kmeans(sample, K1, iters=15, spherical=True, seed=1)
-        s_assign = _assign_flat(sample, c1, spherical=True)
-        s_counts = np.bincount(s_assign, minlength=K1)
-
-        order_s = np.argsort(s_assign)
-        s_offs = np.zeros(K1 + 1, dtype=np.int64)
-        s_offs[1:] = np.cumsum(s_counts)
-        k_per_g = np.maximum(1, np.round(s_counts * (K2_target / s_counts.sum())).astype(np.int32))
-        k_per_g = np.minimum(k_per_g, np.maximum(1, s_counts))
-
-        c2_parts = []
-        c1_offs = np.zeros(K1 + 1, dtype=np.uint32)
-        for g in range(K1):
-            pts = sample[order_s[s_offs[g]:s_offs[g + 1]]]
-            sub_c = (c1[g:g + 1] if len(pts) == 0
-                     else _kmeans(pts, int(k_per_g[g]), iters=12, spherical=True, seed=100 + g))
-            c2_parts.append(sub_c)
-            c1_offs[g + 1] = c1_offs[g] + len(sub_c)
-
-        c2 = np.vstack(c2_parts).astype(np.float32)
-        K2 = c2.shape[0]
-        del order_s, s_assign, c2_parts
-
-        c1_i8, c1_s = _quantize_i8(c1)
-        c2_i8, c2_s = _quantize_i8(c2)
-        c2_q = c2_i8.astype(np.float32) * c2_s.astype(np.float32)[:, None]
-
-        s2 = sample[:500_000]
-        cl_s2 = _assign_two_level(s2, c1, c2, c1_offs, probe1=4)
-        resid = s2 - c2_q[cl_s2]
-
-        books8 = np.empty((PQ8_M, PQ_KS, PQ8_SUB), dtype=np.float32)
-        for m in range(PQ8_M):
-            books8[m] = _kmeans(np.ascontiguousarray(resid[:, m * PQ8_SUB:(m + 1) * PQ8_SUB]),
-                                PQ_KS, iters=18, spherical=False, seed=20 + m)
-        books16 = np.empty((PQ16_M, PQ_KS, PQ16_SUB), dtype=np.float32)
-        for m in range(PQ16_M):
-            books16[m] = _kmeans(np.ascontiguousarray(resid[:, m * PQ16_SUB:(m + 1) * PQ16_SUB]),
-                                 PQ_KS, iters=15, spherical=False, seed=10 + m)
-        del sample, s2, cl_s2, resid
-
-        h8 = [0.5 * (books8[m].astype(np.float64) ** 2).sum(1).astype(np.float32) for m in range(PQ8_M)]
-        h16 = [0.5 * (books16[m].astype(np.float64) ** 2).sum(1).astype(np.float32) for m in range(PQ16_M)]
-
-        assign = np.empty(N, dtype=np.uint16 if K2 < 65536 else np.int32)
-        tmp8_p = os.path.join(idx, "codes8.tmp")
-        tmp16_p = os.path.join(idx, "codes16.tmp")
-        tmp8 = np.memmap(tmp8_p, dtype=np.uint8, mode="w+", shape=(N, PQ8_M))
-        tmp16 = np.memmap(tmp16_p, dtype=np.uint8, mode="w+", shape=(N, PQ16_M))
-        CH = 65536
-        for a in range(0, N, CH):
-            b = min(N, a + CH)
-            x = _fwht(_normalize(np.array(mm[a:b])))
-            cl = _assign_two_level(x, c1, c2, c1_offs, probe1=4)
-            r = x - c2_q[cl]
-            assign[a:b] = cl
-            for m in range(PQ8_M):
-                s = r[:, m * PQ8_SUB:(m + 1) * PQ8_SUB] @ books8[m].T - h8[m]
-                tmp8[a:b, m] = np.argmax(s, axis=1)
-            for m in range(PQ16_M):
-                s = r[:, m * PQ16_SUB:(m + 1) * PQ16_SUB] @ books16[m].T - h16[m]
-                tmp16[a:b, m] = np.argmax(s, axis=1)
-            if (a // CH) % 30 == 0 or b == N:
-                print(f"[build] encoded {b:,}/{N:,} ({time.time()-t0:.0f}s)")
-        tmp8.flush()
-        tmp16.flush()
-
-        order = np.argsort(assign, kind="stable")
-        counts = np.bincount(assign, minlength=K2)
-        c2_offs = np.zeros(K2 + 1, dtype=np.uint32)
-        c2_offs[1:] = np.cumsum(counts, dtype=np.uint64).astype(np.uint32)
-
-        with open(os.path.join(idx, "ids.i32"), "wb") as fi, \
-                open(os.path.join(idx, "codes8.u8"), "wb") as f8, \
-                open(os.path.join(idx, "codes.u8"), "wb") as f16:
-            for a in range(0, N, 2_000_000):
-                sl = order[a:a + 2_000_000]
-                fi.write(sl.astype(np.int32).tobytes())
-                f8.write(np.ascontiguousarray(tmp8[sl]).tobytes())
-                f16.write(np.ascontiguousarray(tmp16[sl]).tobytes())
-
-        del tmp8, tmp16
-        os.remove(tmp8_p)
-        os.remove(tmp16_p)
-
-        c1_i8.tofile(os.path.join(idx, "c1.i8"))
-        c1_s.tofile(os.path.join(idx, "c1_s.f16"))
-        c1_offs.astype(np.uint32).tofile(os.path.join(idx, "c1_offs.u32"))
-        c2_i8.tofile(os.path.join(idx, "c2.i8"))
-        c2_s.tofile(os.path.join(idx, "c2_s.f16"))
-        c2_offs.astype(np.uint32).tofile(os.path.join(idx, "c2_offs.u32"))
-        books8.astype(np.float16).tofile(os.path.join(idx, "pq8.f16"))
-        books16.astype(np.float16).tofile(os.path.join(idx, "pq.f16"))
-        print(f"[build] done in {time.time()-t0:.0f}s.")
-
-    def _shortlist(self, qn_rot: np.ndarray, nprobe1: int, delta: float,
-                   max_nprobe2: int, r_mid: int, r_max: int):
-        r_max = min(r_max, MAX_R)
         idx = self._get_index_dir()
         bytes_read = 0
         dist_bytes = 0
 
-        # Quantize rotated query to int8 (for int8 centroid scans) and float16 (for f16 PQ LUTs)
-        q_scale = np.float32(max(float(np.max(np.abs(qn_rot))), 1e-6) / 127.0)
-        q_i32 = np.clip(np.round(qn_rot / q_scale), -127, 127).astype(np.int8).astype(np.int32)
-        q16 = qn_rot.astype(np.float16)
+        lut_b1, lut_b2, lut_lo2 = _build_112_luts(q_rot)
+        base8 = np.arange(8, dtype=np.int32) * 256
+        base16 = np.arange(16, dtype=np.int32) * 256
 
-        # ---- Stage 1a: Level-1 super-centroid scan (int8 dot product + f16 scale) ----
-        c1 = np.fromfile(os.path.join(idx, "c1.i8"), dtype=np.int8).reshape(-1, DIMENSION)
-        c1_s = np.fromfile(os.path.join(idx, "c1_s.f16"), dtype=np.float16)
-        c1_offs = np.fromfile(os.path.join(idx, "c1_offs.u32"), dtype=np.uint32)
-        bytes_read += c1.nbytes + c1_s.nbytes + c1_offs.nbytes
-        K1 = c1.shape[0]
-        if K1 == 0:
-            return np.empty(0, dtype=np.int64), int(bytes_read), int(dist_bytes)
+        meta = np.fromfile(os.path.join(idx, "meta.u32"), dtype=np.uint32)
+        bytes_read += meta.nbytes
+        ep_l2_loc, ep_glob = int(meta[0]), int(meta[1])
 
-        s1 = (c1.astype(np.int32) @ q_i32).astype(np.float32) * (c1_s.astype(np.float32) * q_scale)
-        dist_bytes += K1 * CENT_I8_BYTES
-        np1 = min(nprobe1, K1)
-        if np1 < K1:
-            probe1 = np.sort(np.argpartition(-s1, np1 - 1)[:np1])
-        else:
-            probe1 = np.arange(K1, dtype=np.int64)
+        p_b1 = os.path.join(idx, "vecs.b1")
+        p_b2 = os.path.join(idx, "vecs.b2")
+        p_lo2 = os.path.join(idx, "vecs.lo2")
+        n_vecs = os.path.getsize(p_b1) // B1_BYTES
 
-        # ---- Stage 1b: Level-2 fine-centroid scan (int8 dot product + f16 scale) ----
-        f_sims, f_starts, f_ends = [], [], []
-        with open(os.path.join(idx, "c2.i8"), "rb") as fc2, \
-                open(os.path.join(idx, "c2_s.f16"), "rb") as fs2, \
-                open(os.path.join(idx, "c2_offs.u32"), "rb") as fo2:
-            for g in probe1:
-                a, b = int(c1_offs[g]), int(c1_offs[g + 1])
-                m = b - a
-                if m == 0:
-                    continue
-                fc2.seek(a * DIMENSION)
-                c2_g = np.fromfile(fc2, dtype=np.int8, count=m * DIMENSION).reshape(m, DIMENSION)
-                fs2.seek(a * FLOAT16_ELEMENT_SIZE)
-                s2_g = np.fromfile(fs2, dtype=np.float16, count=m)
-                fo2.seek(a * 4)
-                o2_g = np.fromfile(fo2, dtype=np.uint32, count=m + 1)
-                bytes_read += c2_g.nbytes + s2_g.nbytes + o2_g.nbytes
+        # Opened fresh inside retrieve_one and explicitly unmapped in finally (strict zero-cache)
+        mm_b1 = np.memmap(p_b1, dtype=np.uint8, mode="r", shape=(n_vecs, B1_BYTES))
+        mm_b2 = np.memmap(p_b2, dtype=np.uint8, mode="r", shape=(n_vecs, B2_BYTES))
+        mm_lo2 = np.memmap(p_lo2, dtype=np.uint8, mode="r", shape=(n_vecs, LO2_BYTES))
 
-                f_sims.append(
-                    (c2_g.astype(np.int32) @ q_i32).astype(np.float32)
-                    * (s2_g.astype(np.float32) * q_scale)
-                )
-                f_starts.append(o2_g[:-1])
-                f_ends.append(o2_g[1:])
-                dist_bytes += m * CENT_I8_BYTES
+        use_pread = hasattr(os, "pread")
+        paths = [
+            os.path.join(idx, "vecs.i8"),
+            os.path.join(idx, "graph_l2.u32"),
+            os.path.join(idx, "graph_l1.u32"),
+            os.path.join(idx, "graph_l0.p25"),
+            self.db_path,
+        ]
+        handles = [
+            os.open(p, os.O_RDONLY) if use_pread else open(p, "rb", buffering=0)
+            for p in paths
+        ]
+        h_i8, h_l2, h_l1, h_l0, h_db = handles
 
-        if not f_sims:
-            return np.empty(0, dtype=np.int64), int(bytes_read), int(dist_bytes)
+        def score_2b(node_ids: List[int]) -> Tuple[np.ndarray, int, int]:
+            arr = np.asarray(node_ids, dtype=np.intp)
+            sc = lut_b1[mm_b1[arr] + base8].sum(axis=1) + lut_b2[
+                mm_b2[arr] + base8
+            ].sum(axis=1)
+            n = arr.size
+            return sc, n * 16, n * 16
 
-        all_f_sims = np.concatenate(f_sims)
-        all_f_starts = np.concatenate(f_starts)
-        all_f_ends = np.concatenate(f_ends)
-
-        np2 = min(max_nprobe2, len(all_f_sims))
-        if np2 < len(all_f_sims):
-            sel2 = np.argpartition(-all_f_sims, np2 - 1)[:np2]
-        else:
-            sel2 = np.arange(len(all_f_sims))
-        sel2 = sel2[np.argsort(-all_f_sims[sel2])]
-
-        # ---- Stage 1c: Build PQ8x8 lookup table (native float16 dot product) ----
-        books8 = np.fromfile(os.path.join(idx, "pq8.f16"), dtype=np.float16).reshape(PQ8_M, PQ_KS, PQ8_SUB)
-        bytes_read += books8.nbytes
-        table8 = np.empty((PQ8_M, PQ_KS), dtype=np.float32)
-        for m in range(PQ8_M):
-            table8[m] = (books8[m] @ q16[m * PQ8_SUB:(m + 1) * PQ8_SUB]).astype(np.float32)
-        dist_bytes += PQ8_M * PQ_KS * (PQ8_SUB * FLOAT16_ELEMENT_SIZE)
-
-        flat8 = table8.reshape(-1)
-        base8 = (np.arange(PQ8_M, dtype=np.uint16) * PQ_KS)
-
-        # ---- Stage 1d: Adaptive PQ8 scan ----
-        # r_mid > r_max enables Stage-2 PQ16 refinement; r_mid <= r_max skips Stage 2.
-        use_stage2 = r_mid > r_max
-        keep_k = r_mid if use_stage2 else r_max
-        sc_buf, pos_buf, csim_buf = [], [], []
-        buf_len = 0
-        flush_thresh = max(4 * keep_k, 65536)
-        top10 = np.full(10, -np.inf, dtype=np.float32)
-        probed = 0
-
-        with open(os.path.join(idx, "codes8.u8"), "rb") as fc:
-            for idx2 in sel2:
-                csim = float(all_f_sims[idx2])
-                if probed >= MIN_PROBES and csim < top10[0] - delta:
-                    break
-                s = int(all_f_starts[idx2])
-                e = int(all_f_ends[idx2])
-                n = e - s
-                if n == 0:
-                    continue
-                probed += 1
-                fc.seek(s * PQ8_M)
-                codes = np.fromfile(fc, dtype=np.uint8, count=n * PQ8_M).reshape(n, PQ8_M)
-                bytes_read += n * PQ8_M
-                dist_bytes += n * PQ8_M
-
-                sc = flat8[codes + base8].sum(axis=1) + csim
-
-                if n > 10:
-                    local_top10 = np.partition(sc, n - 10)[n - 10:]
-                else:
-                    local_top10 = sc
-                if local_top10.max() > top10[0]:
-                    merged = np.concatenate([top10, local_top10])
-                    top10 = np.partition(merged, merged.size - 10)[merged.size - 10:]
-                    top10.sort()
-
-                if n > keep_k:
-                    sel = np.argpartition(-sc, keep_k - 1)[:keep_k]
-                    sc_buf.append(sc[sel])
-                    pos_buf.append(s + sel.astype(np.int64))
-                    if use_stage2:
-                        csim_buf.append(np.full(keep_k, csim, dtype=np.float32))
-                    buf_len += keep_k
-                else:
-                    sc_buf.append(sc)
-                    pos_buf.append(np.arange(s, e, dtype=np.int64))
-                    if use_stage2:
-                        csim_buf.append(np.full(n, csim, dtype=np.float32))
-                    buf_len += n
-
-                if buf_len >= flush_thresh:
-                    all_sc = np.concatenate(sc_buf)
-                    all_pos = np.concatenate(pos_buf)
-                    sel = np.argpartition(-all_sc, keep_k - 1)[:keep_k]
-                    sc_buf = [all_sc[sel]]
-                    pos_buf = [all_pos[sel]]
-                    if use_stage2:
-                        csim_buf = [np.concatenate(csim_buf)[sel]]
-                    buf_len = keep_k
-
-        if not sc_buf:
-            return np.empty(0, dtype=np.int64), int(bytes_read), int(dist_bytes)
-
-        all_sc = np.concatenate(sc_buf)
-        all_pos = np.concatenate(pos_buf)
-        all_csim = np.concatenate(csim_buf) if use_stage2 else None
-
-        if all_sc.size > keep_k:
-            sel = np.argpartition(-all_sc, keep_k - 1)[:keep_k]
-            all_sc = all_sc[sel]
-            all_pos = all_pos[sel]
-            if use_stage2:
-                all_csim = all_csim[sel]
-
-        # ---- Stage 2: PQ16 refinement via exact os.pread on top r_mid survivors ----
-        if use_stage2 and all_pos.size > r_max:
-            books16 = np.fromfile(os.path.join(idx, "pq.f16"), dtype=np.float16).reshape(PQ16_M, PQ_KS, PQ16_SUB)
-            bytes_read += books16.nbytes
-            table16 = np.empty((PQ16_M, PQ_KS), dtype=np.float32)
-            for m in range(PQ16_M):
-                table16[m] = (books16[m] @ q16[m * PQ16_SUB:(m + 1) * PQ16_SUB]).astype(np.float32)
-            dist_bytes += PQ16_M * PQ_KS * (PQ16_SUB * FLOAT16_ELEMENT_SIZE)
-            flat16 = table16.reshape(-1)
-            base16 = (np.arange(PQ16_M, dtype=np.uint16) * PQ_KS)
-
-            srt_p = np.argsort(all_pos, kind="stable")
-            pos_sorted = all_pos[srt_p]
-            codes16 = _pread_rows(
-                os.path.join(idx, "codes.u8"), pos_sorted, PQ16_M, np.uint8
-            ).reshape(-1, PQ16_M)
-            bytes_read += codes16.nbytes
-            dist_bytes += codes16.nbytes
-
-            sc16 = flat16[codes16 + base16].sum(axis=1) + all_csim[srt_p]
-            sel = np.argpartition(-sc16, r_max - 1)[:r_max]
-            order = np.argsort(-sc16[sel], kind="stable")
-            best_pos = pos_sorted[sel[order]]
-        else:
-            order = np.argsort(-all_sc, kind="stable")
-            best_pos = all_pos[order]
-
-        # ---- Stage 3a: Deferred ID read via exact os.pread ----
-        srt = np.argsort(best_pos, kind="stable")
-        cand_ids_sorted = _pread_rows(
-            os.path.join(idx, "ids.i32"), best_pos[srt], 4, np.int32
-        ).astype(np.int64)
-        cand_ids = np.empty_like(cand_ids_sorted)
-        cand_ids[srt] = cand_ids_sorted
-        bytes_read += len(best_pos) * 4
-
-        return cand_ids, int(bytes_read), int(dist_bytes)
-
-    def _exact_scores(self, q32: np.ndarray, cand_ids: np.ndarray):
-        """Stage 3b: exact float32 cosine scoring via os.pread (256 bytes/vector)."""
-        if cand_ids.size == 0:
-            return np.empty(0, dtype=np.float32), 0, 0
-        srt = np.argsort(cand_ids, kind="stable")
-        rows = _pread_rows(
-            self.db_path, cand_ids[srt], ROW_BYTES, np.float32
-        ).reshape(-1, DIMENSION)
-        norms = np.linalg.norm(rows, axis=1)
-        norms[norms == 0] = 1.0
-        sc_sorted = (rows @ q32) / norms
-        scores = np.empty_like(sc_sorted)
-        scores[srt] = sc_sorted
-        nb = len(cand_ids) * ROW_BYTES
-        return scores, nb, nb
-
-    def _retrieve_one_bruteforce(self, query: np.ndarray, skip: int, top_k: int) -> Tuple[List[int], int, int]:
-        """Fallback brute-force scan used only when no index exists on disk (e.g. __main__ demo)."""
-        q = query.reshape(-1).astype(np.float64)
-        step = max(1, int(skip) + 1)
-        num_records = self._get_num_records()
-
-        best_scores = np.full(top_k, -np.inf, dtype=np.float64)
-        best_ids = np.full(top_k, -1, dtype=np.int64)
-        bytes_read = 0
-        distance_computations = 0
-
-        for chunk_start in range(0, num_records, CHUNK_ROWS * step):
-            n_rows = min(CHUNK_ROWS * step, num_records - chunk_start)
-            rows, nb = self._read_rows(chunk_start, n_rows, step)
-            bytes_read += nb
-
-            ids = chunk_start + np.arange(0, n_rows, step, dtype=np.int64)
-            rows64 = rows.astype(np.float64)
-            scores = rows64 @ q
-            distance_computations += rows.shape[0]
-
-            all_scores = np.concatenate([best_scores, scores])
-            all_ids = np.concatenate([best_ids, ids])
-            order = np.lexsort((all_ids, -all_scores))[:top_k]
-            best_scores = all_scores[order]
-            best_ids = all_ids[order]
-
-        dist_bytes = distance_computations * ROW_BYTES
-        result = [int(i) for i in best_ids if i >= 0]
-        return result, int(bytes_read), int(dist_bytes)
-
-    # ------------------------------------------------------------------
-    # Retrieval
-    # ------------------------------------------------------------------
-    def retrieve_one(self, query: Annotated[np.ndarray, (DIMENSION,)],
-                     nprobe1: int, top_k: int = 10) -> Tuple[List[int], int, int]:
-        """
-        Top-k cosine-similarity search for ONE query using 2-Level IVF (int8)
-        + FWHT + 2-Stage Residual PQ (PQ8 -> PQ16) + exact float32 re-ranking.
-        NO CACHE: nothing is stored on `self` or globally; all index and raw
-        database files are read from disk on every call.
-
-        Parameters
-        ----------
-        query   : one vector, shape (DIMENSION,) or (1, DIMENSION)
-        nprobe1 : the TUNABLE parameter (2nd parameter): number of Level-1
-                  super-clusters (out of 256) to probe. Larger nprobe1 widens
-                  the search and increases recall at higher I/O & compute cost.
-                  Tuned operating points: 10, 12, 18, 28, 50, 96, 144.
-        top_k   : number of neighbours to return (3rd parameter, default 10)
-
-        Returns
-        -------
-        result     : list of the top_k row ids, best first
-                     (row number is the vector ID; ties -> lowest ID)
-        bytes_read : bytes read from the database/index files for this query
-        dist_bytes : distance_computations * bytes_per_vector_compared
-                     for this query
-        """
-        query = np.asarray(query, dtype=np.float32)
-        if query.size != DIMENSION:
-            raise ValueError(f"retrieve_one takes ONE query of {DIMENSION} values; "
-                             f"got shape {query.shape}")
-
-        idx = self._get_index_dir()
-        if not os.path.isfile(os.path.join(idx, "c1.i8")):
-            if self._get_num_records() <= 50_000:
-                return self._retrieve_one_bruteforce(query, nprobe1, top_k)
-            raise FileNotFoundError(
-                f"Index files not found in '{idx}'. Build the index first with new_db=True."
+        def score_4b(node_ids: List[int]) -> Tuple[np.ndarray, int, int]:
+            arr = np.asarray(node_ids, dtype=np.intp)
+            sc = (
+                lut_b1[mm_b1[arr] + base8].sum(axis=1)
+                + lut_b2[mm_b2[arr] + base8].sum(axis=1)
+                + lut_lo2[mm_lo2[arr] + base16].sum(axis=1)
             )
+            n = arr.size
+            return sc, n * 32, n * 32
 
-        np1, delta, max_nprobe2, r_mid, r_exact = self._resolve_search_params(nprobe1, top_k)
+        heappush = heapq.heappush
+        heappop = heapq.heappop
+        heapreplace = heapq.heapreplace
 
-        q32 = query.reshape(-1)
-        nq = float(np.linalg.norm(q32))
-        qn = (q32 / (nq if nq > 0 else 1.0)).astype(np.float32)
-        qn_rot = _fwht(qn)
+        try:
+            # ---- Stage 1a: Layer-2 beam descent (16B b1+b2) ----
+            sc0_arr, b0, d0 = score_2b([ep_glob])
+            bytes_read += b0
+            dist_bytes += d0
+            sc0 = float(sc0_arr[0])
 
-        cand, b1, d1 = self._shortlist(qn_rot, np1, delta, max_nprobe2, r_mid, r_exact)
-        if cand.size == 0:
-            return [], int(b1), int(d1)
+            vis_l2 = {ep_glob}
+            c2_h = [(-sc0, ep_l2_loc, ep_glob)]
+            b2_h = [(sc0, ep_l2_loc, ep_glob)]
+            l2_expanded = []
+            while c2_h:
+                nsc, u_loc, u_glob = heappop(c2_h)
+                if len(b2_h) >= ef_l2 and -nsc < b2_h[0][0]:
+                    break
+                raw_u = _read_at(
+                    h_l2, UPPER_ROW_BYTES, u_loc * UPPER_ROW_BYTES, use_pread
+                )
+                bytes_read += len(raw_u)
+                row = np.frombuffer(raw_u, dtype=np.uint32)
+                l2_expanded.append((-nsc, int(row[0]), u_glob))
+                u_locs, u_globs = [], []
+                for nl, ng in zip(
+                    row[2 : 2 + M_UPPER].tolist(), row[2 + M_UPPER :].tolist()
+                ):
+                    if ng not in vis_l2:
+                        vis_l2.add(ng)
+                        u_locs.append(nl)
+                        u_globs.append(ng)
+                if not u_globs:
+                    continue
+                scs, bu, du = score_2b(u_globs)
+                bytes_read += bu
+                dist_bytes += du
+                for nl, ng, sv in zip(u_locs, u_globs, scs.tolist()):
+                    if len(b2_h) < ef_l2:
+                        heappush(b2_h, (sv, nl, ng))
+                        heappush(c2_h, (-sv, nl, ng))
+                    elif sv > b2_h[0][0]:
+                        heapreplace(b2_h, (sv, nl, ng))
+                        heappush(c2_h, (-sv, nl, ng))
 
-        sc, b2, d2 = self._exact_scores(qn, cand)
-        order = np.lexsort((cand, -sc))[:top_k]
-        return [int(i) for i in cand[order]], int(b1 + b2), int(d1 + d2)
+            # ---- Stage 1b: Layer-1 multi-seed beam descent ----
+            l2_expanded.sort(key=lambda x: -x[0])
+            n_l2_seeds = min(4 if ef_l2 > 1 else 1, len(l2_expanded))
+            vis_l1, c1_h, b1_h = set(), [], []
+            for sv, d_loc, g_id in l2_expanded[:n_l2_seeds]:
+                vis_l1.add(g_id)
+                heappush(c1_h, (-sv, d_loc, g_id))
+                heappush(b1_h, (sv, g_id))
 
-    def retrieve(self, queries: Annotated[np.ndarray, (int, DIMENSION)],
-                 skip: int, top_k: int = 10) -> Tuple[List[List[int]], int, int]:
-        """
-        PROVIDED -- DO NOT CHANGE.
-        Calls retrieve_one for every query and sums the counters, so costs are
-        counted per query.
+            while c1_h:
+                nsc, u_loc, u_glob = heappop(c1_h)
+                if len(b1_h) >= ef_l1 and -nsc < b1_h[0][0]:
+                    break
+                raw_u = _read_at(
+                    h_l1, UPPER_ROW_BYTES, u_loc * UPPER_ROW_BYTES, use_pread
+                )
+                bytes_read += len(raw_u)
+                row = np.frombuffer(raw_u, dtype=np.uint32)
+                u_locs, u_globs = [], []
+                for nl, ng in zip(
+                    row[2 : 2 + M_UPPER].tolist(), row[2 + M_UPPER :].tolist()
+                ):
+                    if ng not in vis_l1:
+                        vis_l1.add(ng)
+                        u_locs.append(nl)
+                        u_globs.append(ng)
+                if not u_globs:
+                    continue
+                scs, bu, du = score_2b(u_globs)
+                bytes_read += bu
+                dist_bytes += du
+                for nl, ng, sv in zip(u_locs, u_globs, scs.tolist()):
+                    if len(b1_h) < ef_l1:
+                        heappush(b1_h, (sv, ng))
+                        heappush(c1_h, (-sv, nl, ng))
+                    elif sv > b1_h[0][0]:
+                        heapreplace(b1_h, (sv, ng))
+                        heappush(c1_h, (-sv, nl, ng))
 
-        Returns
-        -------
-        results    : list with one list of top_k row ids per query
-        bytes_read : sum of bytes_read over all queries
-        dist_bytes : sum of dist_bytes over all queries
-        """
+            b1_h.sort(key=lambda x: -x[0])
+            seed_ids = [ng for _, ng in b1_h[:n_seeds]]
+            seed_scs, bs, ds = score_4b(seed_ids)
+            bytes_read += bs
+            dist_bytes += ds
+
+            # ---- Stage 2: Batched Layer-0 Beam Search + Unbiased 1+1+2 Cascade ----
+            visited = set()
+            vis_add = visited.add
+            cand, best, top_k_heap = [], [], []
+            for nid, sv in zip(seed_ids, seed_scs.tolist()):
+                vis_add(nid)
+                heappush(cand, (-sv, nid))
+                heappush(best, (sv, nid))
+                heappush(top_k_heap, sv)
+
+            hops = 0
+            stale = 0
+            while cand:
+                warmup = hops < _WARMUP_HOPS or len(top_k_heap) < _K_TRACK
+                cur_batch_cap = 1 if warmup else b_pop
+
+                if not warmup and hops >= 10 and stale >= patience:
+                    break
+
+                batch_u = []
+                stopped = False
+                while cand and len(batch_u) < cur_batch_cap:
+                    sc_top = -cand[0][0]
+                    if len(best) >= ef and sc_top < best[0][0]:
+                        stopped = True
+                        break
+                    if (
+                        hops >= 10
+                        and len(top_k_heap) >= _K_TRACK
+                        and sc_top < top_k_heap[0] - gap_delta
+                    ):
+                        stopped = True
+                        break
+                    _, u = heappop(cand)
+                    batch_u.append(u)
+
+                if not batch_u:
+                    break
+
+                nb_pop = len(batch_u)
+                hops += nb_pop
+
+                raw_l0 = _read_prefix_rows(
+                    h_l0, batch_u, id_read_bytes, NODE_L0_BYTES, use_pread
+                )
+                bytes_read += len(raw_l0)
+                nbr_mat = _unpack_ids_25bit_batch(
+                    np.frombuffer(raw_l0, dtype=np.uint8).reshape(
+                        nb_pop, id_read_bytes
+                    ),
+                    m_read,
+                )
+
+                unvis = []
+                u_app = unvis.append
+                for v in nbr_mat.reshape(-1).tolist():
+                    if v not in visited:
+                        vis_add(v)
+                        u_app(v)
+                if not unvis:
+                    stale += nb_pop
+                    if stopped:
+                        break
+                    continue
+
+                improved_top = False
+                if warmup:
+                    scs, bf, df = score_4b(unvis)
+                    bytes_read += bf
+                    dist_bytes += df
+                    for v, sv in zip(unvis, scs.tolist()):
+                        if len(best) < ef:
+                            heappush(best, (sv, v))
+                            heappush(cand, (-sv, v))
+                        elif sv > best[0][0]:
+                            heapreplace(best, (sv, v))
+                            heappush(cand, (-sv, v))
+                        if len(top_k_heap) < _K_TRACK:
+                            heappush(top_k_heap, sv)
+                            improved_top = True
+                        elif sv > top_k_heap[0]:
+                            heapreplace(top_k_heap, sv)
+                            improved_top = True
+                else:
+                    gap_floor = top_k_heap[0] - gap_delta
+                    floor_s = (
+                        max(best[0][0], gap_floor) if len(best) >= ef else gap_floor
+                    )
+
+                    # Bitplane 1 (8 B)
+                    u_arr = np.asarray(unvis, dtype=np.intp)
+                    sb1 = lut_b1[mm_b1[u_arr] + base8].sum(axis=1)
+                    b1_b = u_arr.size * B1_BYTES
+                    bytes_read += b1_b
+                    dist_bytes += b1_b
+
+                    m1 = (_ALPHA1 * sb1) >= (floor_s - _M1)
+                    if m1.any():
+                        u1 = u_arr[m1]
+                        # Bitplane 2 (+8 B)
+                        sb12 = sb1[m1] + lut_b2[mm_b2[u1] + base8].sum(axis=1)
+                        b2_b = u1.size * B2_BYTES
+                        bytes_read += b2_b
+                        dist_bytes += b2_b
+
+                        m2 = (_ALPHA2 * sb12) >= (floor_s - _M2)
+                        if m2.any():
+                            u2 = u1[m2]
+                            # Lower 2 bitplanes (+16 B -> exact 4-bit SQ)
+                            s_full = sb12[m2] + lut_lo2[mm_lo2[u2] + base16].sum(axis=1)
+                            lo_b = u2.size * LO2_BYTES
+                            bytes_read += lo_b
+                            dist_bytes += lo_b
+
+                            for v, sv in zip(u2.tolist(), s_full.tolist()):
+                                if sv >= floor_s:
+                                    if len(best) < ef:
+                                        heappush(best, (sv, v))
+                                        heappush(cand, (-sv, v))
+                                    elif sv > best[0][0]:
+                                        heapreplace(best, (sv, v))
+                                        heappush(cand, (-sv, v))
+                                if sv > top_k_heap[0]:
+                                    heapreplace(top_k_heap, sv)
+                                    improved_top = True
+
+                stale = 0 if improved_top else (stale + nb_pop)
+                if stopped:
+                    break
+
+            # ---- Stage 3a: int8 Reranking (66 B/vec, heapq.nlargest) ----
+            top_r = heapq.nlargest(min(r_i8, len(best)), best)
+            c1 = np.array([nid for _, nid in top_r], dtype=np.int64)
+            c1_s = c1[np.argsort(c1, kind="stable")]
+            raw_i8 = _read_rows(h_i8, c1_s.tolist(), VEC_I8_BYTES, use_pread)
+            bytes_read += len(raw_i8)
+            arr_i8 = np.frombuffer(raw_i8, dtype=np.uint8).reshape(-1, VEC_I8_BYTES)
+            q_scale = np.float32(max(float(np.max(np.abs(q_rot))), 1e-6) / 127.0)
+            q_i32 = (
+                np.clip(np.round(q_rot / q_scale), -127, 127)
+                .astype(np.int8)
+                .astype(np.int32)
+            )
+            v_i8 = arr_i8[:, :DIMENSION].view(np.int8).astype(np.int32)
+            v_sc = np.frombuffer(
+                np.ascontiguousarray(arr_i8[:, DIMENSION:]), dtype=np.float16
+            ).astype(np.float32)
+            sc_i8 = (v_i8 @ q_i32).astype(np.float32) * (v_sc * q_scale)
+            dist_bytes += len(c1_s) * VEC_I8_BYTES
+
+            k2 = min(r_f32, len(c1_s))
+            c2 = c1_s[np.argpartition(-sc_i8, k2 - 1)[:k2]] if len(c1_s) > k2 else c1_s
+
+            # ---- Stage 3b: Exact float32 Cosine Reranking (256 B/vec) ----
+            c2_s = c2[np.argsort(c2, kind="stable")]
+            raw_f32 = _read_rows(h_db, c2_s.tolist(), ROW_BYTES, use_pread)
+            bytes_read += len(raw_f32)
+            rows_f32 = np.frombuffer(raw_f32, dtype=np.float32).reshape(-1, DIMENSION)
+            norms = np.linalg.norm(rows_f32, axis=1)
+            norms[norms == 0] = 1.0
+            sc_f32 = (rows_f32 @ qn) / norms
+            dist_bytes += len(c2_s) * ROW_BYTES
+
+            order = np.lexsort((c2_s, -sc_f32))[:top_k]
+            return [int(i) for i in c2_s[order]], int(bytes_read), int(dist_bytes)
+        finally:
+            for mm in (mm_b1, mm_b2, mm_lo2):
+                mm._mmap.close()
+            for h in handles:
+                if use_pread:
+                    os.close(h)
+                else:
+                    h.close()
+
+    def retrieve(
+        self,
+        queries: Annotated[np.ndarray, (int, DIMENSION)],
+        skip: int,
+        top_k: int = 10,
+    ) -> Tuple[List[List[int]], int, int]:
+        """PROVIDED -- DO NOT CHANGE."""
         queries = np.atleast_2d(np.asarray(queries, dtype=np.float32))
         results = []
         total_bytes_read = 0
@@ -756,9 +681,6 @@ class VecDB:
             total_dist_bytes += dist_bytes
         return results, total_bytes_read, total_dist_bytes
 
-    # ------------------------------------------------------------------
-    # Similarity measure (provided; kept for reference / checking)
-    # ------------------------------------------------------------------
     def _cal_score(self, vec1, vec2):
         dot_product = np.dot(vec1, vec2)
         norm_vec1 = np.linalg.norm(vec1)
@@ -766,20 +688,11 @@ class VecDB:
         return dot_product / (norm_vec1 * norm_vec2)
 
 
-# ----------------------------------------------------------------------
-# Cost and recall helpers (use them to check your own numbers)
-# ----------------------------------------------------------------------
-C = 100                     # exchange rate between computation and bytes
-FLOAT32_VECTOR_BYTES = 256  # 64 * 4
-
-
 def total_cost(bytes_read: int, dist_bytes: int) -> float:
-    """cost = bytes_read + C * dist_bytes / 256"""
     return bytes_read + C * dist_bytes / FLOAT32_VECTOR_BYTES
 
 
 def recall_at_k(results: List[List[int]], truth: List[List[int]]) -> float:
-    """Mean fraction of the true top-k found, averaged over queries."""
     hits = [len(set(r) & set(t)) / len(t) for r, t in zip(results, truth)]
     return float(np.mean(hits))
 
@@ -809,10 +722,14 @@ if __name__ == "__main__":
     Q = rng.random((20, DIMENSION)).astype(np.float32)
 
     truth, b0, d0 = db.retrieve(Q, 0, 10)
-    print(f"skip=0  bytes_read={b0:,}  dist_bytes={d0:,}  cost={total_cost(b0, d0):,.0f}")
-    for s in (10, 12, 18, 28, 50, 96, 144):
+    print(
+        f"skip=0  bytes_read={b0:,}  dist_bytes={d0:,}  cost={total_cost(b0, d0):,.0f}"
+    )
+    for s in (260, 400, 680, 1050, 2750, 5600, 12000):
         t0 = time.time()
         res, b, d = db.retrieve(Q, s, 10)
-        print(f"skip={s:<2d} recall={recall_at_k(res, truth):.3f}  bytes_read={b:,}  "
-              f"dist_bytes={d:,}  cost={total_cost(b, d):,.0f}  10log(cost)={10 * np.log10(total_cost(b, d)):,.0f}  ({time.time()-t0:.2f}s)")
+        print(
+            f"skip={s:<2d} recall={recall_at_k(res, truth):.3f}  bytes_read={b:,}  "
+            f"dist_bytes={d:,}  cost={total_cost(b, d):,.0f}  10log(cost)={10 * np.log10(total_cost(b, d)):,.0f}  ({time.time()-t0:.2f}s)"
+        )
     os.remove(demo_path)
