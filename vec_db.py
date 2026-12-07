@@ -725,7 +725,7 @@ if __name__ == "__main__":
     print(
         f"skip=0  bytes_read={b0:,}  dist_bytes={d0:,}  cost={total_cost(b0, d0):,.0f}"
     )
-    for s in (260, 400, 680, 1050, 2750, 5600, 12000):
+    for s in (280, 400, 680, 1050, 2750, 5600, 12200):
         t0 = time.time()
         res, b, d = db.retrieve(Q, s, 10)
         print(
