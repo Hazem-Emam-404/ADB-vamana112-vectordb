@@ -1,0 +1,270 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 800" width="800" height="800" role="img" aria-label="Vamana112 Hybrid HNSW and Vamana System Architecture">
+  <defs>
+    <!-- Subtle engineering notebook dot grid -->
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1" fill="#D5CCB9" opacity="0.55"/>
+    </pattern>
+
+    <!-- Soft organic drop shadow -->
+    <filter id="paperShadow" x="-6%" y="-6%" width="114%" height="118%">
+      <feDropShadow dx="2" dy="3" stdDeviation="3.5" flood-color="#3A3126" flood-opacity="0.07"/>
+    </filter>
+
+    <!-- Rounded arrowheads -->
+    <marker id="arrInk" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 2 2.5 L 9.5 6 L 2 9.5" fill="none" stroke="#6B6257" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrSage" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 2 2.5 L 9.5 6 L 2 9.5" fill="none" stroke="#3F7A5E" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrTerra" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 2 2.5 L 9.5 6 L 2 9.5" fill="none" stroke="#C56245" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrOchre" viewBox="0 0 12 12" refX="9" refY="6" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 2 2.5 L 9.5 6 L 2 9.5" fill="none" stroke="#B67C28" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 25px; font-weight: 700; fill: #2B2621; letter-spacing: -0.4px; }
+      .sub { font-size: 13px; font-weight: 500; fill: #6F675D; }
+      .zone { font-size: 13.5px; font-weight: 700; letter-spacing: 0.1px; }
+      .box-t { font-size: 14.5px; font-weight: 700; fill: #2B2621; }
+      .box-s { font-size: 11.5px; font-weight: 500; fill: #685F55; }
+      .note { font-size: 11px; font-style: italic; font-weight: 500; fill: #7B7166; }
+      .layer-tag { font-size: 13px; font-weight: 700; fill: #2B5E47; }
+      .layer-cnt { font-size: 10.5px; font-weight: 600; fill: #587D6B; }
+      .chip { font-size: 11.5px; font-weight: 600; fill: #4E473F; }
+    </style>
+  </defs>
+
+  <!-- Warm Notebook Canvas (1:1 Square) -->
+  <rect x="2" y="2" width="796" height="796" rx="24" fill="#FAF7F0" stroke="#E0D8C8" stroke-width="2"/>
+  <rect x="14" y="14" width="772" height="772" rx="18" fill="url(#dotGrid)"/>
+
+  <!-- ==================== TITLE ==================== -->
+  <text x="400" y="50" text-anchor="middle" class="sans title">Vamana112 Architecture</text>
+  <text x="400" y="72" text-anchor="middle" class="sans sub">Hybrid HNSW + Vamana · 1+1+2 Bitplane Cascade</text>
+
+  <!-- ==================== ROW 1: QUERY & ROTATION ==================== -->
+  <!-- Query Box -->
+  <g filter="url(#paperShadow)">
+    <rect x="52" y="98" width="212" height="72" rx="16" fill="#EAF2F7" stroke="#5A85A0" stroke-width="2"/>
+  </g>
+  <!-- Mini Vector Bars Icon -->
+  <g transform="translate(72, 118)" fill="#4D7A96">
+    <rect x="0" y="14" width="5" height="18" rx="2.5" opacity="0.65"/>
+    <rect x="8" y="6" width="5" height="26" rx="2.5"/>
+    <rect x="16" y="18" width="5" height="14" rx="2.5" opacity="0.75"/>
+    <rect x="24" y="2" width="5" height="30" rx="2.5" opacity="0.9"/>
+  </g>
+  <text x="116" y="131" class="sans box-t">Query</text>
+  <text x="116" y="150" class="mono box-s">64-D float32</text>
+
+  <!-- Curved Connector Query -> Prep -->
+  <path d="M 268 134 Q 302 124 334 134" fill="none" stroke="#6B6257" stroke-width="2.1" stroke-linecap="round" marker-end="url(#arrInk)"/>
+
+  <!-- Rotate + LUTs Box -->
+  <g filter="url(#paperShadow)">
+    <rect x="342" y="98" width="406" height="72" rx="16" fill="#F2F7FA" stroke="#5A85A0" stroke-width="2"/>
+  </g>
+  <!-- Left Half: RFWHT -->
+  <text x="444" y="131" text-anchor="middle" class="sans box-t">Norm + RFWHT</text>
+  <text x="444" y="150" text-anchor="middle" class="sans box-s">even 64-D spread</text>
+
+  <!-- Soft Divider -->
+  <line x1="546" y1="114" x2="546" y2="154" stroke="#B7CEDD" stroke-width="1.6" stroke-dasharray="4,4"/>
+
+  <!-- Right Half: LUTs -->
+  <text x="647" y="131" text-anchor="middle" class="sans box-t">Query LUTs</text>
+  <text x="647" y="150" text-anchor="middle" class="mono box-s">32 KiB · 0 disk I/O</text>
+
+  <!-- Organic Curved Connectors Down to Stage 1 & Cascade -->
+  <path d="M 426 174 C 414 200, 260 192, 232 222" fill="none" stroke="#3F7A5E" stroke-width="2.2" stroke-linecap="round" marker-end="url(#arrSage)"/>
+  <path d="M 647 174 C 647 196, 608 198, 602 222" fill="none" stroke="#C56245" stroke-width="2" stroke-dasharray="5,5" stroke-linecap="round" marker-end="url(#arrTerra)"/>
+  <text x="652" y="206" class="sans note" style="fill:#B3563B;">LUTs</text>
+
+  <!-- ==================== ROW 2: VISUAL CENTERPIECE ==================== -->
+
+  <!-- LEFT CONTAINER: HYBRID HNSW + VAMANA GRAPH -->
+  <g filter="url(#paperShadow)">
+    <rect x="44" y="230" width="352" height="338" rx="22" fill="#F2F8F4" stroke="#5B9177" stroke-width="2"/>
+  </g>
+  <text x="220" y="259" text-anchor="middle" class="sans zone" fill="#2B5E47">Hybrid HNSW + Vamana</text>
+
+  <!-- LAYER 2 (Top Small Perspective Plane) -->
+  <text x="68" y="302" class="sans layer-tag">L2</text>
+  <text x="68" y="317" class="mono layer-cnt">2K</text>
+  <polygon points="148,280 318,280 344,322 122,322" fill="#E1F0E7" stroke="#5B9177" stroke-width="1.6" stroke-linejoin="round"/>
+  <!-- L2 Edges & Nodes -->
+  <g stroke="#7CB097" stroke-width="1.5" fill="none">
+    <line x1="176" y1="302" x2="232" y2="294"/>
+    <line x1="232" y1="294" x2="292" y2="306"/>
+    <line x1="176" y1="302" x2="242" y2="312"/>
+  </g>
+  <path d="M 176 302 L 232 294" stroke="#C56245" stroke-width="2.4" stroke-linecap="round"/>
+  <circle cx="176" cy="302" r="5" fill="#4D7A96"/>
+  <circle cx="232" cy="294" r="5" fill="#C56245"/>
+  <circle cx="292" cy="306" r="4" fill="#5B9177"/>
+  <circle cx="242" cy="312" r="4" fill="#5B9177"/>
+
+  <!-- LAYER 1 (Mid Perspective Plane) -->
+  <text x="68" y="388" class="sans layer-tag">L1</text>
+  <text x="68" y="403" class="mono layer-cnt">65K</text>
+  <polygon points="128,358 338,358 366,412 104,412" fill="#D5EBDF" stroke="#488267" stroke-width="1.7" stroke-linejoin="round"/>
+  <!-- L1 Edges & Nodes -->
+  <g stroke="#73A88E" stroke-width="1.4" fill="none">
+    <line x1="150" y1="388" x2="204" y2="375"/>
+    <line x1="204" y1="375" x2="264" y2="394"/>
+    <line x1="204" y1="375" x2="262" y2="370"/>
+    <line x1="262" y1="370" x2="322" y2="386"/>
+    <line x1="264" y1="394" x2="322" y2="386"/>
+    <line x1="150" y1="388" x2="210" y2="401"/>
+  </g>
+  <path d="M 204 375 L 264 394" stroke="#C56245" stroke-width="2.4" stroke-linecap="round"/>
+  <circle cx="150" cy="388" r="4" fill="#5B9177"/>
+  <circle cx="204" cy="375" r="5" fill="#3F7A5E"/>
+  <circle cx="262" cy="370" r="4" fill="#5B9177"/>
+  <circle cx="264" cy="394" r="5" fill="#C56245"/>
+  <circle cx="322" cy="386" r="4" fill="#5B9177"/>
+  <circle cx="210" cy="401" r="3.8" fill="#5B9177"/>
+
+  <!-- LAYER 0 (Large Vamana Plane) -->
+  <text x="64" y="490" class="sans layer-tag" style="font-size:14px;">L0</text>
+  <text x="64" y="506" class="mono layer-cnt">20M</text>
+  <polygon points="116,450 356,450 382,528 96,528" fill="#C5E3D3" stroke="#326B51" stroke-width="2" stroke-linejoin="round"/>
+  <!-- L0 Vamana Mesh Edges & Nodes -->
+  <g stroke="#5F977D" stroke-width="1.4" fill="none">
+    <line x1="136" y1="498" x2="178" y2="472"/>
+    <line x1="178" y1="472" x2="236" y2="476"/>
+    <line x1="178" y1="472" x2="196" y2="510"/>
+    <line x1="236" y1="476" x2="288" y2="468"/>
+    <line x1="236" y1="476" x2="262" y2="512"/>
+    <line x1="236" y1="476" x2="314" y2="496"/>
+    <line x1="288" y1="468" x2="344" y2="486"/>
+    <line x1="314" y1="496" x2="344" y2="486"/>
+    <line x1="262" y1="512" x2="314" y2="496"/>
+    <line x1="196" y1="510" x2="262" y2="512"/>
+    <line x1="136" y1="498" x2="196" y2="510"/>
+  </g>
+  <!-- Highlighted Vamana Walk -->
+  <path d="M 236 476 L 314 496 L 344 486" fill="none" stroke="#C56245" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="136" cy="498" r="4" fill="#4C866B"/>
+  <circle cx="178" cy="472" r="4" fill="#4C866B"/>
+  <circle cx="196" cy="510" r="4" fill="#4C866B"/>
+  <circle cx="236" cy="476" r="5" fill="#2B5E47"/>
+  <circle cx="288" cy="468" r="4" fill="#4C866B"/>
+  <circle cx="262" cy="512" r="4" fill="#4C866B"/>
+  <circle cx="314" cy="496" r="5" fill="#C56245"/>
+  <circle cx="344" cy="486" r="5.5" fill="#B54D32"/>
+
+  <!-- Cross-Layer Jump Arrows (Foreground so arrowheads stay crisp) -->
+  <path d="M 232 301 C 230 330, 210 338, 206 367" fill="none" stroke="#2F6B4F" stroke-width="2.1" stroke-dasharray="4,3" stroke-linecap="round" marker-end="url(#arrSage)"/>
+  <text x="248" y="343" class="sans note" style="fill:#3B7056;">fast jump</text>
+
+  <path d="M 264 401 C 266 426, 242 436, 238 468" fill="none" stroke="#2F6B4F" stroke-width="2.1" stroke-dasharray="4,3" stroke-linecap="round" marker-end="url(#arrSage)"/>
+  <text x="276" y="434" class="sans note" style="fill:#3B7056;">seeds</text>
+
+  <!-- Subtle bottom label inside L0 card -->
+  <text x="236" y="553" text-anchor="middle" class="mono layer-cnt" style="fill:#37634E;">Vamana M0=32 · 25-bit packed</text>
+
+  <!-- ==================== BRIDGE ARROWS (L0 <-> CASCADE) ==================== -->
+  <path d="M 398 478 Q 418 472 436 478" fill="none" stroke="#C56245" stroke-width="2.1" stroke-linecap="round" marker-end="url(#arrTerra)"/>
+  <path d="M 438 506 Q 418 512 400 506" fill="none" stroke="#3F7A5E" stroke-width="2.1" stroke-linecap="round" marker-end="url(#arrSage)"/>
+  <text x="418" y="468" text-anchor="middle" class="sans note" style="font-size:10px; fill:#B3563B;">IDs</text>
+  <text x="418" y="524" text-anchor="middle" class="sans note" style="font-size:10px; fill:#366C53;">score</text>
+
+  <!-- ==================== RIGHT CONTAINER: 1+1+2 CASCADE ==================== -->
+  <g filter="url(#paperShadow)">
+    <rect x="442" y="230" width="314" height="338" rx="22" fill="#FDF4EF" stroke="#CF7458" stroke-width="2"/>
+  </g>
+  <text x="599" y="259" text-anchor="middle" class="sans zone" fill="#A24B32">1 + 1 + 2 Bitplane Cascade</text>
+
+  <!-- Subtle Funnel Silhouette Behind Tiles -->
+  <polygon points="484,284 714,284 670,536 528,536" fill="#F8E2D7" opacity="0.55"/>
+
+  <!-- Step 1: b1 (widest) -->
+  <g filter="url(#paperShadow)">
+    <rect x="476" y="284" width="246" height="58" rx="14" fill="#CE6C4E"/>
+  </g>
+  <text x="599" y="311" text-anchor="middle" class="sans" style="font-size:15px; font-weight:700; fill:#FFFFFF;">b1 · 8 B</text>
+  <text x="599" y="329" text-anchor="middle" class="sans" style="font-size:11px; font-weight:500; fill:#FDEAE3;">coarse 1-bit filter</text>
+
+  <!-- Pruned Curve 1 -->
+  <path d="M 702 342 Q 724 358 726 380" fill="none" stroke="#C56245" stroke-width="1.6" stroke-dasharray="3,3" stroke-linecap="round"/>
+  <text x="724" y="395" text-anchor="middle" class="sans note" style="font-size:10px; fill:#B3563B;">✕ pruned</text>
+
+  <!-- Down Arrow 1 -->
+  <line x1="599" y1="344" x2="599" y2="372" stroke="#C56245" stroke-width="2.1" stroke-linecap="round" marker-end="url(#arrTerra)"/>
+
+  <!-- Step 2: b2 (medium) -->
+  <g filter="url(#paperShadow)">
+    <rect x="502" y="380" width="194" height="58" rx="14" fill="#C98344"/>
+  </g>
+  <text x="599" y="407" text-anchor="middle" class="sans" style="font-size:15px; font-weight:700; fill:#FFFFFF;">b2 · +8 B</text>
+  <text x="599" y="425" text-anchor="middle" class="sans" style="font-size:11px; font-weight:500; fill:#FEF2E4;">mid 2-bit filter</text>
+
+  <!-- Pruned Curve 2 -->
+  <path d="M 684 438 Q 704 454 706 474" fill="none" stroke="#C98344" stroke-width="1.6" stroke-dasharray="3,3" stroke-linecap="round"/>
+  <text x="712" y="488" text-anchor="middle" class="sans note" style="font-size:10px; fill:#B06E30;">✕</text>
+
+  <!-- Down Arrow 2 -->
+  <line x1="599" y1="440" x2="599" y2="468" stroke="#C56245" stroke-width="2.1" stroke-linecap="round" marker-end="url(#arrTerra)"/>
+
+  <!-- Step 3: lo2 (narrowest) -->
+  <g filter="url(#paperShadow)">
+    <rect x="524" y="476" width="150" height="62" rx="14" fill="#468367"/>
+  </g>
+  <text x="599" y="505" text-anchor="middle" class="sans" style="font-size:15px; font-weight:700; fill:#FFFFFF;">lo2 · +16 B</text>
+  <text x="599" y="523" text-anchor="middle" class="sans" style="font-size:11px; font-weight:500; fill:#E4F4EC;">exact 4-bit score</text>
+
+  <text x="599" y="556" text-anchor="middle" class="sans note" style="fill:#9B4D35;">drops most bad neighbors early</text>
+
+  <!-- ==================== CONNECTOR TO RERANK ==================== -->
+  <path d="M 220 570 C 218 594, 162 590, 158 614" fill="none" stroke="#B67C28" stroke-width="2.2" stroke-linecap="round" marker-end="url(#arrOchre)"/>
+  <text x="234" y="596" class="sans note" style="fill:#9B671E;">top beam candidates</text>
+
+  <!-- ==================== ROW 3: RERANK & TOP-10 ==================== -->
+  <!-- Stage 3a: int8 -->
+  <g filter="url(#paperShadow)">
+    <rect x="52" y="622" width="210" height="82" rx="16" fill="#FBF3E2" stroke="#C9923B" stroke-width="2"/>
+  </g>
+  <text x="157" y="655" text-anchor="middle" class="sans box-t">int8 Rerank</text>
+  <text x="157" y="676" text-anchor="middle" class="mono box-s">66 B · 58–800 vecs</text>
+
+  <!-- Curved Arrow 3a -> 3b -->
+  <path d="M 266 663 Q 290 654 312 663" fill="none" stroke="#B67C28" stroke-width="2.1" stroke-linecap="round" marker-end="url(#arrOchre)"/>
+
+  <!-- Stage 3b: float32 -->
+  <g filter="url(#paperShadow)">
+    <rect x="320" y="622" width="214" height="82" rx="16" fill="#F8EBD1" stroke="#B47A22" stroke-width="2"/>
+  </g>
+  <text x="427" y="655" text-anchor="middle" class="sans box-t">Exact float32</text>
+  <text x="427" y="676" text-anchor="middle" class="mono box-s">256 B · 18–80 vecs</text>
+
+  <!-- Curved Arrow 3b -> Top-10 -->
+  <path d="M 538 663 Q 562 654 584 663" fill="none" stroke="#B67C28" stroke-width="2.1" stroke-linecap="round" marker-end="url(#arrOchre)"/>
+
+  <!-- Top-10 Output -->
+  <g filter="url(#paperShadow)">
+    <rect x="592" y="622" width="156" height="82" rx="18" fill="#2B2723" stroke="#D49B41" stroke-width="2.2"/>
+  </g>
+  <text x="670" y="657" text-anchor="middle" class="sans" style="font-size:17px; font-weight:700; fill:#FAF7F0;">★ Top-10</text>
+  <text x="670" y="678" text-anchor="middle" class="mono" style="font-size:11px; font-weight:600; fill:#E6BC72;">up to 99.2% recall</text>
+
+  <!-- ==================== MINIMAL BOTTOM CHIPS ==================== -->
+  <g transform="translate(0, 732)">
+    <rect x="74" y="0" width="142" height="34" rx="17" fill="#EFE9DC" stroke="#DCD3C2" stroke-width="1.2"/>
+    <text x="145" y="21" text-anchor="middle" class="sans chip">Zero Cache</text>
+
+    <rect x="234" y="0" width="154" height="34" rx="17" fill="#EFE9DC" stroke="#DCD3C2" stroke-width="1.2"/>
+    <text x="311" y="21" text-anchor="middle" class="sans chip">≤ 12 MB RAM</text>
+
+    <rect x="406" y="0" width="154" height="34" rx="17" fill="#EFE9DC" stroke="#DCD3C2" stroke-width="1.2"/>
+    <text x="483" y="21" text-anchor="middle" class="sans chip">3.7 GiB Disk</text>
+
+    <rect x="578" y="0" width="148" height="34" rx="17" fill="#E4F1E9" stroke="#B7D7C5" stroke-width="1.2"/>
+    <text x="652" y="21" text-anchor="middle" class="sans chip" style="fill:#2B5E47;">Rank 4 / 18</text>
+  </g>
+</svg>

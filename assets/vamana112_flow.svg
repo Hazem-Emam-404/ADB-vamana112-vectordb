@@ -1,0 +1,256 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 300" width="820" height="300" role="img" aria-label="Dynamic visualization of Vamana112 3-layer graph descent and 1+1+2 bitplane cascade">
+  <defs>
+    <filter id="glowSoft" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3.5" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="cardElev" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#2D261E" flood-opacity="0.06"/>
+    </filter>
+
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBF9F5"/>
+      <stop offset="100%" stop-color="#F4EFE6"/>
+    </linearGradient>
+
+    <linearGradient id="gateB1" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#DF8A6F"/>
+      <stop offset="100%" stop-color="#C66649"/>
+    </linearGradient>
+    <linearGradient id="gateB2" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#DCA05E"/>
+      <stop offset="100%" stop-color="#C47D3B"/>
+    </linearGradient>
+    <linearGradient id="gateLo2" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#69A589"/>
+      <stop offset="100%" stop-color="#448266"/>
+    </linearGradient>
+    <linearGradient id="streamTrack" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#5B9A7E" stop-opacity="0.22"/>
+      <stop offset="45%" stop-color="#C66649" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#C98E34" stop-opacity="0.32"/>
+    </linearGradient>
+
+    <!-- Motion paths for Graph Descent (L2 -> L1 -> L0) -->
+    <path id="graphHopPath" d="M 118 82 L 164 82 L 138 144 L 194 148 L 168 214 L 224 208"/>
+
+    <!-- Motion paths for Bitplane Cascade Particles -->
+    <!-- Pruned at b1 (8B) -->
+    <path id="dropB1a" d="M 244 198 C 285 182, 325 148, 366 132 C 384 140, 392 184, 398 248"/>
+    <path id="dropB1b" d="M 244 210 C 288 198, 328 164, 366 154 C 386 168, 396 208, 404 252"/>
+    <path id="dropB1c" d="M 244 218 C 284 206, 324 182, 366 174 C 384 190, 390 222, 394 254"/>
+    <path id="dropB1d" d="M 244 202 C 288 188, 326 136, 366 118 C 382 132, 390 176, 395 246"/>
+
+    <!-- Pruned at b2 (+8B) -->
+    <path id="dropB2a" d="M 244 204 C 292 184, 330 144, 370 142 L 456 142 C 474 156, 482 198, 488 248"/>
+    <path id="dropB2b" d="M 244 212 C 292 196, 330 162, 370 162 L 456 162 C 474 178, 480 214, 486 252"/>
+
+    <!-- Survivors passing b1 -> b2 -> lo2 -> int8 -> f32 -> Top-10 -->
+    <path id="passTop1" d="M 244 206 C 295 186, 332 150, 370 149 L 548 149 L 642 149 L 732 149"/>
+    <path id="passTop2" d="M 244 210 C 295 192, 332 156, 370 156 L 548 156 L 642 156 L 732 156"/>
+
+    <style>
+      .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .kicker { font-size: 10px; font-weight: 700; letter-spacing: 1.1px; fill: #6C645A; }
+      .zone-lbl { font-size: 12px; font-weight: 700; fill: #2E2A26; }
+      .micro { font-size: 10px; font-weight: 600; fill: #7A7167; }
+      .gate-name { font-size: 11px; font-weight: 700; fill: #FFFFFF; }
+      .gate-sub { font-size: 9.5px; font-weight: 600; fill: #FFF4EE; }
+
+      @keyframes livePulse {
+        0%, 100% { opacity: 1; transform: scale(1); }
+        50% { opacity: 0.45; transform: scale(1.25); }
+      }
+      @keyframes targetHalo {
+        0%, 100% { opacity: 0.22; r: 36; }
+        50% { opacity: 0.48; r: 42; }
+      }
+      @keyframes gateBreath {
+        0%, 100% { opacity: 0.92; }
+        50% { opacity: 1; }
+      }
+      .live-dot { transform-origin: 36px 32px; animation: livePulse 2.4s ease-in-out infinite; }
+      .halo-ring { animation: targetHalo 3.2s ease-in-out infinite; }
+      .gate-bar { animation: gateBreath 3s ease-in-out infinite; }
+    </style>
+  </defs>
+
+  <!-- Outer Editorial Card -->
+  <rect x="2" y="2" width="816" height="296" rx="20" fill="url(#bgGrad)" stroke="#E3DBD0" stroke-width="1.8"/>
+
+  <!-- Top Minimal Header Bar -->
+  <circle cx="36" cy="32" r="4.5" fill="#4C8B70" class="live-dot"/>
+  <text x="49" y="36" class="sans kicker">VAMANA112 · LIVE QUERY PIPELINE</text>
+
+  <rect x="614" y="20" width="178" height="24" rx="12" fill="#EDE7DC" stroke="#DDD4C6" stroke-width="1"/>
+  <text x="703" y="35.5" text-anchor="middle" class="sans micro" style="fill:#4C453D;">20M → Top-10 · ≤12 MB RAM</text>
+
+  <!-- ==================== STAGE 1: 3-LAYER GRAPH (LEFT) ==================== -->
+  <g filter="url(#cardElev)">
+    <rect x="26" y="58" width="226" height="202" rx="14" fill="#FFFFFF" stroke="#D5E4DC" stroke-width="1.3"/>
+  </g>
+
+  <!-- Subtle Horizontal Layer Bands -->
+  <rect x="38" y="68" width="202" height="36" rx="8" fill="#F4FAF7"/>
+  <rect x="38" y="124" width="202" height="44" rx="8" fill="#EEF7F2"/>
+  <rect x="38" y="186" width="202" height="62" rx="8" fill="#E6F3EC"/>
+
+  <!-- Layer Tags -->
+  <text x="50" y="90" class="mono micro" style="fill:#3F7D63; font-weight:700;">L2</text>
+  <text x="50" y="150" class="mono micro" style="fill:#3F7D63; font-weight:700;">L1</text>
+  <text x="50" y="221" class="mono micro" style="fill:#2B634B; font-weight:700;">L0</text>
+
+  <!-- Graph Edges -->
+  <g stroke="#BBD7C8" stroke-width="1.3" fill="none">
+    <!-- L2 -->
+    <line x1="118" y1="82" x2="164" y2="82"/>
+    <line x1="164" y1="82" x2="206" y2="88"/>
+    <!-- L2->L1 -->
+    <line x1="164" y1="82" x2="138" y2="144" stroke-dasharray="3,3" stroke="#85B8A0"/>
+    <!-- L1 -->
+    <line x1="94" y1="146" x2="138" y2="144"/>
+    <line x1="138" y1="144" x2="194" y2="148"/>
+    <line x1="138" y1="144" x2="168" y2="135"/>
+    <line x1="168" y1="135" x2="222" y2="144"/>
+    <!-- L1->L0 -->
+    <line x1="194" y1="148" x2="168" y2="214" stroke-dasharray="3,3" stroke="#85B8A0"/>
+    <!-- L0 mesh -->
+    <line x1="92" y1="216" x2="128" y2="202"/>
+    <line x1="128" y1="202" x2="168" y2="214"/>
+    <line x1="128" y1="202" x2="152" y2="234"/>
+    <line x1="168" y1="214" x2="200" y2="232"/>
+    <line x1="168" y1="214" x2="224" y2="208"/>
+    <line x1="200" y1="232" x2="224" y2="208"/>
+  </g>
+
+  <!-- Active Traversal Trail -->
+  <path d="M 118 82 L 164 82 L 138 144 L 194 148 L 168 214 L 224 208" fill="none" stroke="#4C8B70" stroke-width="2" stroke-opacity="0.45"/>
+
+  <!-- Graph Nodes -->
+  <g fill="#8BBCA4">
+    <circle cx="118" cy="82" r="4.5" fill="#4A7C9B"/>
+    <circle cx="164" cy="82" r="4"/>
+    <circle cx="206" cy="88" r="3.5"/>
+    <circle cx="94" cy="146" r="3.5"/>
+    <circle cx="138" cy="144" r="4.2"/>
+    <circle cx="168" cy="135" r="3.5"/>
+    <circle cx="194" cy="148" r="4.2"/>
+    <circle cx="222" cy="144" r="3.5"/>
+    <circle cx="92" cy="216" r="3.5"/>
+    <circle cx="128" cy="202" r="3.8"/>
+    <circle cx="152" cy="234" r="3.5"/>
+    <circle cx="168" cy="214" r="4.5" fill="#4C8B70"/>
+    <circle cx="200" cy="232" r="3.8"/>
+    <circle cx="224" cy="208" r="5" fill="#C66649"/>
+  </g>
+
+  <!-- Animated Query Beacon Hopping L2 -> L1 -> L0 -->
+  <circle r="6.5" fill="#C66649" filter="url(#glowSoft)">
+    <animateMotion dur="4.2s" repeatCount="indefinite" keyPoints="0;0.18;0.42;0.62;0.85;1" keyTimes="0;0.16;0.38;0.58;0.82;1" calcMode="spline" keySplines="0.4 0 0.2 1; 0.4 0 0.2 1; 0.4 0 0.2 1; 0.4 0 0.2 1; 0.4 0 0.2 1">
+      <mpath href="#graphHopPath"/>
+    </animateMotion>
+    <animate attributeName="opacity" values="0.2;1;1;1;1;0.2" keyTimes="0;0.08;0.45;0.75;0.94;1" dur="4.2s" repeatCount="indefinite"/>
+  </circle>
+
+  <!-- ==================== STAGE 2: 1+1+2 CASCADE FUNNEL (CENTER) ==================== -->
+  <!-- Subtle Funnel Guide Envelope -->
+  <path d="M 252 194 C 296 176, 326 112, 368 106 L 548 134 L 642 142 L 732 146 L 732 162 L 642 166 L 548 174 L 368 198 C 326 196, 296 218, 252 222 Z" fill="url(#streamTrack)"/>
+
+  <!-- Subtle Prune Rejection Arcs -->
+  <path d="M 382 198 Q 396 216 402 242" fill="none" stroke="#D27F64" stroke-width="1.3" stroke-dasharray="3,3" opacity="0.55"/>
+  <path d="M 470 186 Q 482 208 486 242" fill="none" stroke="#D1954E" stroke-width="1.3" stroke-dasharray="3,3" opacity="0.55"/>
+
+  <!-- ==================== ANIMATED CANDIDATE PARTICLES (BEHIND GATES) ==================== -->
+  <!-- Particles dropped at b1 (terracotta fading softly downward) -->
+  <circle r="4.2" fill="#D67C60">
+    <animateMotion dur="3.4s" begin="-0.3s" repeatCount="indefinite"><mpath href="#dropB1a"/></animateMotion>
+    <animate attributeName="opacity" values="0;0.9;0.9;0.45;0" keyTimes="0;0.1;0.52;0.82;1" dur="3.4s" begin="-0.3s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="3.8" fill="#D67C60">
+    <animateMotion dur="3.6s" begin="-1.4s" repeatCount="indefinite"><mpath href="#dropB1b"/></animateMotion>
+    <animate attributeName="opacity" values="0;0.85;0.85;0.4;0" keyTimes="0;0.1;0.52;0.82;1" dur="3.6s" begin="-1.4s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="4" fill="#CE7053">
+    <animateMotion dur="3.2s" begin="-2.2s" repeatCount="indefinite"><mpath href="#dropB1c"/></animateMotion>
+    <animate attributeName="opacity" values="0;0.85;0.85;0.4;0" keyTimes="0;0.1;0.52;0.82;1" dur="3.2s" begin="-2.2s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="3.6" fill="#DD896E">
+    <animateMotion dur="3.8s" begin="-2.9s" repeatCount="indefinite"><mpath href="#dropB1d"/></animateMotion>
+    <animate attributeName="opacity" values="0;0.85;0.85;0.4;0" keyTimes="0;0.1;0.52;0.82;1" dur="3.8s" begin="-2.9s" repeatCount="indefinite"/>
+  </circle>
+
+  <!-- Particles dropped at b2 (warm amber fading softly downward) -->
+  <circle r="4.2" fill="#D19248">
+    <animateMotion dur="4.0s" begin="-0.9s" repeatCount="indefinite"><mpath href="#dropB2a"/></animateMotion>
+    <animate attributeName="opacity" values="0;0.95;0.95;0.45;0" keyTimes="0;0.08;0.64;0.86;1" dur="4.0s" begin="-0.9s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="3.8" fill="#D19248">
+    <animateMotion dur="4.2s" begin="-2.7s" repeatCount="indefinite"><mpath href="#dropB2b"/></animateMotion>
+    <animate attributeName="opacity" values="0;0.9;0.9;0.45;0" keyTimes="0;0.08;0.64;0.86;1" dur="4.2s" begin="-2.7s" repeatCount="indefinite"/>
+  </circle>
+
+  <!-- Surviving High-Value Candidates gliding straight to Top-10 -->
+  <circle r="5" fill="#D99B38" filter="url(#glowSoft)">
+    <animateMotion dur="4.6s" begin="-0.5s" repeatCount="indefinite"><mpath href="#passTop1"/></animateMotion>
+    <animate attributeName="opacity" values="0;1;1;1;0" keyTimes="0;0.07;0.5;0.93;1" dur="4.6s" begin="-0.5s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="4.6" fill="#4C8B70" filter="url(#glowSoft)">
+    <animateMotion dur="4.6s" begin="-2.0s" repeatCount="indefinite"><mpath href="#passTop2"/></animateMotion>
+    <animate attributeName="opacity" values="0;1;1;1;0" keyTimes="0;0.07;0.5;0.93;1" dur="4.6s" begin="-2.0s" repeatCount="indefinite"/>
+  </circle>
+  <circle r="4.8" fill="#C98A2E" filter="url(#glowSoft)">
+    <animateMotion dur="4.6s" begin="-3.5s" repeatCount="indefinite"><mpath href="#passTop1"/></animateMotion>
+    <animate attributeName="opacity" values="0;1;1;1;0" keyTimes="0;0.07;0.5;0.93;1" dur="4.6s" begin="-3.5s" repeatCount="indefinite"/>
+  </circle>
+
+  <!-- Gate 1: b1 (8B) -->
+  <g filter="url(#cardElev)" class="gate-bar">
+    <rect x="352" y="92" width="38" height="120" rx="11" fill="url(#gateB1)"/>
+    <text x="371" y="148" text-anchor="middle" class="sans gate-name">b1</text>
+    <text x="371" y="162" text-anchor="middle" class="mono gate-sub">8B</text>
+  </g>
+
+  <!-- Gate 2: b2 (+8B) -->
+  <g filter="url(#cardElev)" class="gate-bar" style="animation-delay:0.5s;">
+    <rect x="442" y="108" width="38" height="88" rx="11" fill="url(#gateB2)"/>
+    <text x="461" y="148" text-anchor="middle" class="sans gate-name">b2</text>
+    <text x="461" y="162" text-anchor="middle" class="mono gate-sub">+8B</text>
+  </g>
+
+  <!-- Gate 3: lo2 (+16B) -->
+  <g filter="url(#cardElev)" class="gate-bar" style="animation-delay:1s;">
+    <rect x="532" y="122" width="42" height="60" rx="11" fill="url(#gateLo2)"/>
+    <text x="553" y="149" text-anchor="middle" class="sans gate-name">lo2</text>
+    <text x="553" y="162" text-anchor="middle" class="mono gate-sub">+16B</text>
+  </g>
+
+  <!-- Pruned subtle label underneath b1/b2 -->
+  <text x="442" y="256" text-anchor="middle" class="sans micro" style="fill:#B8674E; opacity:0.85;">pruned early</text>
+
+  <!-- ==================== STAGE 3: RERANK & TOP-10 (RIGHT) ==================== -->
+  <!-- Stage 3a & 3b compact bars -->
+  <g filter="url(#cardElev)">
+    <rect x="614" y="128" width="32" height="48" rx="9" fill="#FFFFFF" stroke="#D7B270" stroke-width="1.5"/>
+    <text x="630" y="156" text-anchor="middle" class="mono micro" style="fill:#9B671E; font-weight:700;">i8</text>
+
+    <rect x="656" y="132" width="32" height="40" rx="9" fill="#FFFFFF" stroke="#C9923B" stroke-width="1.6"/>
+    <text x="672" y="156" text-anchor="middle" class="mono micro" style="fill:#875512; font-weight:700;">f32</text>
+  </g>
+
+  <!-- Top-10 Glowing Target -->
+  <circle cx="746" cy="152" r="38" fill="#D49B3E" opacity="0.22" class="halo-ring"/>
+  <g filter="url(#cardElev)">
+    <circle cx="746" cy="152" r="31" fill="#2A2622" stroke="#D49B3E" stroke-width="2.2"/>
+  </g>
+  <text x="746" y="149" text-anchor="middle" class="sans" style="font-size:12px; font-weight:700; fill:#FAF8F4;">Top-10</text>
+  <text x="746" y="164" text-anchor="middle" class="mono" style="font-size:9.5px; font-weight:600; fill:#E4B768;">99.2%</text>
+
+  <!-- Bottom Minimal Zone Labels -->
+  <text x="139" y="282" text-anchor="middle" class="sans zone-lbl">3-Layer Graph</text>
+  <text x="462" y="282" text-anchor="middle" class="sans zone-lbl">1 + 1 + 2 Bitplane Cascade</text>
+  <text x="698" y="282" text-anchor="middle" class="sans zone-lbl">Rerank → Top-10</text>
+</svg>
